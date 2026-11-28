@@ -1,5 +1,5 @@
 # Use BellSoft Liberica OpenJRE 21 (Debian) as the base image
-FROM ghcr.io/bell-sw/liberica-openjre-debian:21
+FROM ghcr.io/bell-sw/liberica-openjre-debian:27
 
 # Define build argument for JAR version
 ARG ROXDB_VERSION=1.0-SNAPSHOT

@@ -339,16 +339,15 @@ class RoxDBImplTest {
 
     String table = "users";
 
-    roxdb.executeTransaction(
-        (txCtx) -> {
-          txCtx.put(table, item);
-          // item2 does not exist - update will call put straight away
-          txCtx.update(table, item2);
-          // item already exists - update will merge new and old attributes
-          item.attributes().put("new_attribute", "new value");
-          txCtx.update(table, item);
-          txCtx.delete(table, key2);
-        });
+    roxdb.executeTransaction(txCtx -> {
+      txCtx.put(table, item);
+      // item2 does not exist - update will call put straight away
+      txCtx.update(table, item2);
+      // item already exists - update will merge new and old attributes
+      item.attributes().put("new_attribute", "new value");
+      txCtx.update(table, item);
+      txCtx.delete(table, key2);
+    });
 
     Item retrievedItem = roxdb.getItem("users", key);
     Assertions.assertEquals(item, retrievedItem);
@@ -376,17 +375,16 @@ class RoxDBImplTest {
     Assertions.assertThrows(
         RuntimeException.class,
         () -> {
-          roxdb.executeTransaction(
-              (txCtx) -> {
-                txCtx.put(table, item);
-                // item2 does not exist - update will call put straight away
-                txCtx.update(table, item2);
-                // item already exists - update will merge new and old attributes
-                item.attributes().put("new_attribute", "new value");
-                txCtx.update(table, item);
-                txCtx.delete(table, key2);
-                throw new RuntimeException("interrupted");
-              });
+          roxdb.executeTransaction(txCtx -> {
+            txCtx.put(table, item);
+            // item2 does not exist - update will call put straight away
+            txCtx.update(table, item2);
+            // item already exists - update will merge new and old attributes
+            item.attributes().put("new_attribute", "new value");
+            txCtx.update(table, item);
+            txCtx.delete(table, key2);
+            throw new RuntimeException("interrupted");
+          });
         });
     Item retrievedItem = roxdb.getItem("users", key);
     Assertions.assertNull(retrievedItem);

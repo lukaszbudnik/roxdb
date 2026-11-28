@@ -139,14 +139,13 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
   private List<ValidationResult> validateTransactionKeys(
       ItemRequest.TransactWriteItems transactWriteItems) {
     return transactWriteItems.getItemsList().stream()
-        .map(
-            item ->
-                switch (item.getOperationCase()) {
-                  case PUT -> item.getPut().getItem().getKey();
-                  case UPDATE -> item.getUpdate().getItem().getKey();
-                  case DELETE -> item.getDelete().getKey();
-                  default -> throw new IllegalArgumentException("Invalid operation");
-                })
+        .map(item ->
+            switch (item.getOperationCase()) {
+              case PUT -> item.getPut().getItem().getKey();
+              case UPDATE -> item.getUpdate().getItem().getKey();
+              case DELETE -> item.getDelete().getKey();
+              default -> throw new IllegalArgumentException("Invalid operation");
+            })
         .map(ProtoUtils::protoToModel)
         .map(KeyValidator::isValid)
         .flatMap(Collection::stream)
@@ -248,32 +247,30 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       throws RocksDBException {
     List<com.github.lukaszbudnik.roxdb.v1.Key> modifiedKeys = new ArrayList<>();
 
-    roxDB.executeTransaction(
-        (txCtx) -> {
-          for (ItemRequest.TransactWriteItem transactWriteItem :
-              transactWriteItems.getItemsList()) {
-            switch (transactWriteItem.getOperationCase()) {
-              case PUT -> {
-                txCtx.put(
-                    transactWriteItem.getPut().getTable(),
-                    ProtoUtils.protoToModel(transactWriteItem.getPut().getItem()));
-                modifiedKeys.add(transactWriteItem.getPut().getItem().getKey());
-              }
-              case UPDATE -> {
-                txCtx.update(
-                    transactWriteItem.getUpdate().getTable(),
-                    ProtoUtils.protoToModel(transactWriteItem.getUpdate().getItem()));
-                modifiedKeys.add(transactWriteItem.getUpdate().getItem().getKey());
-              }
-              case DELETE -> {
-                txCtx.delete(
-                    transactWriteItem.getDelete().getTable(),
-                    ProtoUtils.protoToModel(transactWriteItem.getDelete().getKey()));
-                modifiedKeys.add(transactWriteItem.getDelete().getKey());
-              }
-            }
+    roxDB.executeTransaction(txCtx -> {
+      for (ItemRequest.TransactWriteItem transactWriteItem : transactWriteItems.getItemsList()) {
+        switch (transactWriteItem.getOperationCase()) {
+          case PUT -> {
+            txCtx.put(
+                transactWriteItem.getPut().getTable(),
+                ProtoUtils.protoToModel(transactWriteItem.getPut().getItem()));
+            modifiedKeys.add(transactWriteItem.getPut().getItem().getKey());
           }
-        });
+          case UPDATE -> {
+            txCtx.update(
+                transactWriteItem.getUpdate().getTable(),
+                ProtoUtils.protoToModel(transactWriteItem.getUpdate().getItem()));
+            modifiedKeys.add(transactWriteItem.getUpdate().getItem().getKey());
+          }
+          case DELETE -> {
+            txCtx.delete(
+                transactWriteItem.getDelete().getTable(),
+                ProtoUtils.protoToModel(transactWriteItem.getDelete().getKey()));
+            modifiedKeys.add(transactWriteItem.getDelete().getKey());
+          }
+        }
+      }
+    });
 
     responseBuilder.setTransactWriteItemsResponse(
         ItemResponse.TransactWriteItemsResponse.newBuilder()

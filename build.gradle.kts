@@ -4,6 +4,7 @@ plugins {
     id("jacoco")
     id("application")
     id("com.gradleup.shadow") version "9.6.1"
+    id("com.diffplug.spotless") version "8.12.0"
 }
 
 group = "com.github.lukaszbudnik"
@@ -62,6 +63,13 @@ dependencies {
 java {
     sourceCompatibility = JavaVersion.VERSION_21
     targetCompatibility = JavaVersion.VERSION_21
+}
+
+spotless {
+    java {
+        target("src/**/*.java")
+        googleJavaFormat()
+    }
 }
 
 protobuf {

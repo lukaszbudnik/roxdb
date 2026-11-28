@@ -1,6 +1,53 @@
 version: 2
 updates:
+  # Maintain dependencies for GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "07:00"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Maintain dependencies for Gradle
   - package-ecosystem: "gradle"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+      time: "02:00"
+    groups:
+      opentelemetry:
+        patterns:
+          - "io.opentelemetry:*"
+        update-types:
+          - "minor"
+          - "patch"
+      grpc-protobuf:
+        patterns:
+          - "io.grpc:*"
+          - "com.google.protobuf:*"
+        update-types:
+          - "minor"
+          - "patch"
+      gradle-dependencies:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "io.opentelemetry:*"
+          - "io.grpc:*"
+          - "com.google.protobuf:*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Maintain dependencies for Docker image
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+      time: "05:00"

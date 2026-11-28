@@ -20,10 +20,9 @@ public class ProtoUtils {
     Map<String, Object> result = new HashMap<>();
     struct
         .getFieldsMap()
-        .forEach(
-            (key, value) -> {
-              result.put(key, valueToObject(value));
-            });
+        .forEach((key, value) -> {
+          result.put(key, valueToObject(value));
+        });
     return result;
   }
 

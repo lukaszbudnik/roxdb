@@ -2,238 +2,278 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![Java CI](https://github.com/lukaszbudnik/roxdb/actions/workflows/gradle.yml/badge.svg)](https://github.com/lukaszbudnik/roxdb/actions/workflows/gradle.yml) [![Docker Image CI](https://github.com/lukaszbudnik/roxdb/actions/workflows/docker-image.yml/badge.svg)](https://github.com/lukaszbudnik/roxdb/actions/workflows/docker-image.yml) [![GitHub Issues](https://img.shields.io/github/issues/lukaszbudnik/roxdb)](https://github.com/lukaszbudnik/roxdb/issues)
 
-**DynamoDB-like implementation on RocksDB over gRPC.**
+**A lightweight, DynamoDB-like key-value and range-query server built on RocksDB over gRPC.**
 
-## Project Description
+RoxDB exposes core DynamoDB-style operations (`PutItem`, `UpdateItem`, `DeleteItem`, `GetItem`, `Query`, `TransactWriteItems`) over bidirectional gRPC streaming using RocksDB `TransactionDB` for persistent storage, with built-in TLS/mTLS, OpenTelemetry metrics export, multi-arch Docker images, and Kubernetes manifests.
 
-RoxDB is an open-source project that aims to provide a basic DynamoDB-like API using RocksDB as the storage engine.
-Instead of the standard HTTP JSON API, RoxDB leverages gRPC for efficient and high-performance communication.
+```mermaid
+flowchart LR
+    Client["gRPC Client (grpcurl / stub)"] -->|"TLS / mTLS (optional)<br/>ProcessItems bidi stream"| Server["RoxDBServer (:50051)"]
+    Server --> Service["RoxDBGrpcService<br/>HealthService · Reflection"]
+    Service --> Engine["RoxDBImpl<br/>RocksDB TransactionDB"]
+    subgraph Storage["RocksDB on Disk"]
+        CF1[("CF: users<br/>pk ␟ sk → attributes")]
+        CF2[("CF: accounts<br/>pk ␟ sk → attributes")]
+    end
+    Engine --> CF1
+    Engine --> CF2
+    Engine -.->|"OTLP gRPC (optional)"| OTel["OpenTelemetry Collector"]
+    OTel -.-> Prom["Prometheus"]
+```
 
-This project is primarily focused on:
+## 🤖 AI-Assisted PRs Welcome
 
-1. **DynamoDB-like API Implementation:** Implementing core DynamoDB-like functionalities using RocksDB for persistent
-   storage.
-2. **gRPC Integration:** Utilizing gRPC for communication, offering advantages like binary serialization, strong typing,
-   and improved performance compared to HTTP JSON.
-3. **Code Generation with Amazon Q:** Leveraging Amazon Q for code generation to accelerate development and ensure
-   consistency.
-4. **Consultation with Google Gemini:** Leveraging Google Gemini for consultations on software engineering best
-   practices.
+Contributions — whether handcrafted, AI-assisted, or AI-generated — are most welcome.
 
-## Motivation
+1. Pick any `⬜ todo` item from [ROADMAP.md](ROADMAP.md) (each has a **Problem**, **Proposal**, and **Acceptance criteria**).
+2. Read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) (or point your coding agent straight at them).
+3. Run `./gradlew spotlessApply && ./gradlew build` locally — CI enforces Google Java Style, JUnit tests, and **≥80% overall / ≥60% changed-file** JaCoCo coverage.
 
-This project was born out of the desire to explore alternative storage solutions for DynamoDB-like workloads and to
-experiment with the benefits of gRPC in data-intensive applications. It also serves as a practical demonstration of
-using AI-powered code generation tools like Amazon Q to streamline development.
+## 🤔 Why RoxDB?
 
-## Features
+RoxDB started as a fun exploration of DynamoDB-style data modeling on top of RocksDB over gRPC instead of HTTP JSON. Today it gives you a small, self-hostable, Apache 2.0 server with:
 
-* **DynamoDB-like API:** `PutItem`, `UpdateItem`, `DeleteItem`, `GetItem`, `Query`, `TransactWriteItems`.
-* **RocksDB Storage:** Utilizing RocksDB for fast and reliable data storage.
-* **gRPC Interface:** Providing a high-performance gRPC API for client interactions.
-* **Transport Security:** Support for TLS encryption and mutual TLS (mTLS) authentication for secure client-server
-  communication.
-* **Efficient Data Serialization:** Leveraging gRPC's Protocol Buffers for efficient data serialization.
-* **Containerization & Orchestration:** multi-arch (`linux/amd64` and `linux/arm64`) Docker container support for easy
-  deployment, quick-start Kubernetes manifests provided
-* **Observability with OpenTelemetry:** Built-in OpenTelemetry integration for monitoring RocksDB metrics and
-  operational insights.
+- **📦 DynamoDB-style data model:** Composite `(partition_key, sort_key)` keys with lexicographical sort-key range queries (`INCLUSIVE` / `EXCLUSIVE` bounds) and atomic multi-item writes (`TransactWriteItems`).
+- **⚡ Bidirectional gRPC streaming:** Pipeline mixed operations (`PutItem`, `UpdateItem`, `GetItem`, `DeleteItem`, `Query`, `TransactWriteItems`) over a single `ProcessItems` stream with `correlation_id` matching, gRPC Health Checking, and Server Reflection.
+- **🔒 Transport security built in:** Run plaintext locally, enable server TLS, or enforce mutual TLS (mTLS) client certificate verification via environment variables.
+- **📊 RocksDB observability:** Export any RocksDB `TickerType` and `HistogramType` statistics over OpenTelemetry OTLP gRPC to Prometheus.
+- **🐳 Cloud-native packaging:** Multi-arch (`linux/amd64` and `linux/arm64`) Docker images on GHCR and ready-to-run Kubernetes manifests (`StatefulSet`, TLS secret, OTel Collector, Prometheus).
+- **🆓 Apache 2.0:** Fully open source, small Java 21 codebase (~25 source classes), easy to read and extend.
 
-## Getting Started
+### Current Limitations (Honest Status)
 
-### Running the Server
+RoxDB is an early, experimental single-node server — not a drop-in production replacement for Amazon DynamoDB:
 
-1. **Pull and start the Docker container:**
+- **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
+- **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
+- **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, conditional writes, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
+- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (Kryo thread-safety & JSON array serialization, unsynchronized Column Family creation, `Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
-   ```bash
-   docker pull ghcr.io/lukaszbudnik/roxdb:edge
-   docker run -d -p 50051:50051 ghcr.io/lukaszbudnik/roxdb:edge
-   ```
+## ⚖️ How it compares
 
-2. **Or deploy RoxDB service to Kubernetes:**
+|                                | RoxDB                                  | DynamoDB Local             | ScyllaDB Alternator            | Embedded RocksDB          |
+| ------------------------------ | -------------------------------------- | -------------------------- | ------------------------------ | ------------------------- |
+| Wire protocol                  | gRPC (Protobuf streaming)              | HTTP JSON (AWS SDK)        | HTTP JSON (AWS SDK)            | In-process library only   |
+| Storage engine                 | RocksDB (`TransactionDB`)              | SQLite                     | ScyllaDB (distributed C++)     | RocksDB                   |
+| Built-in TLS / mTLS            | ✅                                     | ❌ (needs reverse proxy)   | ✅                             | n/a                       |
+| OpenTelemetry metrics          | ✅ RocksDB OTLP export                 | ❌                         | ⚠️ Prometheus native           | Manual wiring             |
+| `TransactWriteItems`           | ✅ (Put / Update / Delete)             | ✅                         | ⚠️ Limited (LWT)               | Manual (`TransactionDB`)  |
+| Secondary indexes (GSI / LSI)  | 🗺️ [roadmap](ROADMAP.md)               | ✅                         | ✅                             | ❌                        |
+| Clustering / HA                | ❌ single-node                         | ❌ single-node             | ✅ multi-node                  | ❌ single-node            |
+| Licence                        | Apache 2.0                             | Proprietary (Amazon)       | Source-available / Enterprise  | Apache 2.0 / GPLv2        |
 
-   See [kubernetes/README.md](kubernetes/README.md).
+Choose **DynamoDB Local** or **ScyllaDB Alternator** if you need drop-in AWS SDK HTTP JSON compatibility today. Choose **RoxDB** if you want a minimal gRPC + RocksDB server to experiment with, learn from, or contribute to.
 
-4. **Test:**
+## 📋 Table of Contents
 
-   Using [grpcurl](https://github.com/fullstorydev/grpcurl):
+- [🚀 Quick Start](#-quick-start)
+- [🧩 Core Concepts](#-core-concepts)
+- [⚙️ Configuration](#-configuration)
+- [☸️ Kubernetes Deployment](#-kubernetes-deployment)
+- [🛠️ Building Locally](#-building-locally)
+- [🗺️ Roadmap](#-roadmap)
+- [🤝 Contributing](#-contributing)
+- [📄 License](#-license)
 
-   ```bash
-   export ROXDB_ENDPOINT=localhost:50051
-   # Describe the service
-   grpcurl -plaintext ${ROXDB_ENDPOINT} describe com.github.lukaszbudnik.roxdb.v1.RoxDB
-   # Check service health
-   grpcurl -plaintext -d '{"service": "com.github.lukaszbudnik.roxdb.v1.RoxDB"}' ${ROXDB_ENDPOINT} grpc.health.v1.Health/Check
-   # Stream PutItem, UpdateItem, GetItem, DeleteItem, Query, and TransactWriteItems in a single call
-   grpcurl -d @ -plaintext ${ROXDB_ENDPOINT} com.github.lukaszbudnik.roxdb.v1.RoxDB/ProcessItems << EOM
-   {
-     "correlation_id": "123",
-     "put_item": {
-       "table": "users",
-       "item": {
-         "key": {
-           "partition_key": "user#123",
-           "sort_key": "settings"
-         },
-         "attributes": {
-           "field1": "value1",
-           "field2": 123
-         }
-       }
-     }
-   }
-   {
-     "correlation_id": "123",
-     "put_item": {
-       "table": "users",
-       "item": {
-         "key": {
-           "partition_key": "user#123",
-           "sort_key": "address"
-         },
-         "attributes": {
-           "country": "Poland",
-           "city": "Wejherowo"
-         }
-       }
-     }
-   }
-   {
-     "correlation_id": "124",
-     "update_item": {
-       "table": "users",
-       "item": {
-         "key": {
-           "partition_key": "user#123",
-           "sort_key": "settings"
-         },
-         "attributes": {
-           "field1": "new value for field1",
-           "field3": "brand new field"
-         }
-       }
-     }
-   }
-   {
-     "correlation_id": "125",
-     "get_item": {
-       "table": "users",
-       "key": {
-         "partition_key": "user#123",
-         "sort_key": "settings"
-       }
-     }
-   }
-   {
-     "correlation_id": "query-with-no-sort-key-range-1",
-     "query": {
-       "table": "users",
-       "partition_key": "user#123",
-       "limit": 10
-     }
-   }
-   {
-     "correlation_id": "query-with-sort-key-and-boundaries-1",
-     "query": {
-       "table": "users",
-       "partition_key": "user#123",
-       "limit": 10,
-       "sort_key_range": {
-         "start": {
-           "value": "address",
-           "type": "INCLUSIVE"
-         },
-         "end": {
-           "value": "settings",
-           "type": "EXCLUSIVE"
-         }
-       }
-     }
-   }
-   {
-     "correlation_id": "126",
-     "delete_item": {
-       "table": "users",
-       "key": {
-         "partition_key": "user#123",
-         "sort_key": "settings"
-       }
-     }
-   }
-   {
-     "correlation_id": "127",
-     "delete_item": {
-       "table": "users",
-       "key": {
-         "partition_key": "user#123",
-         "sort_key": "address"
-       }
-     }
-   }
-   {
-     "correlation_id": "128",
-     "get_item": {
-       "table": "users",
-       "key": {
-         "partition_key": "user#123",
-         "sort_key": "settings"
-       }
-     }
-   }
-   {
-     "correlation_id": "txn-123",
-     "transact_write_items": {
-       "items": [
-         {
-           "put": {
-             "table": "accounts",
-             "item": {
-             "key": {
-               "partition_key": "user#1",
-               "sort_key": "account"
-             },
-             "attributes": {
-               "value": 30
-             }
-           }
+## 🚀 Quick Start
+
+### 1. Start the Docker container
+
+```bash
+docker pull ghcr.io/lukaszbudnik/roxdb:edge
+docker run -d --name roxdb -p 50051:50051 ghcr.io/lukaszbudnik/roxdb:edge
+```
+
+### 2. Inspect & health-check with `grpcurl`
+
+Using [grpcurl](https://github.com/fullstorydev/grpcurl):
+
+```bash
+export ROXDB_ENDPOINT=localhost:50051
+
+# Describe the service via gRPC Server Reflection
+grpcurl -plaintext ${ROXDB_ENDPOINT} describe com.github.lukaszbudnik.roxdb.v1.RoxDB
+
+# Check service health
+grpcurl -plaintext -d '{"service": "com.github.lukaszbudnik.roxdb.v1.RoxDB"}' \
+  ${ROXDB_ENDPOINT} grpc.health.v1.Health/Check
+```
+
+### 3. Put, Get, and Query items
+
+```bash
+grpcurl -d @ -plaintext ${ROXDB_ENDPOINT} com.github.lukaszbudnik.roxdb.v1.RoxDB/ProcessItems << 'EOM'
+{
+  "correlation_id": "put-1",
+  "put_item": {
+    "table": "users",
+    "item": {
+      "key": { "partition_key": "user#123", "sort_key": "settings" },
+      "attributes": { "theme": "dark", "retries": 3 }
+    }
+  }
+}
+{
+  "correlation_id": "get-1",
+  "get_item": {
+    "table": "users",
+    "key": { "partition_key": "user#123", "sort_key": "settings" }
+  }
+}
+{
+  "correlation_id": "query-1",
+  "query": {
+    "table": "users",
+    "partition_key": "user#123",
+    "limit": 10
+  }
+}
+EOM
+```
+
+<details>
+<summary>Full streaming example (PutItem, UpdateItem, Query with SortKeyRange, DeleteItem, TransactWriteItems)</summary>
+
+```bash
+grpcurl -d @ -plaintext ${ROXDB_ENDPOINT} com.github.lukaszbudnik.roxdb.v1.RoxDB/ProcessItems << 'EOM'
+{
+  "correlation_id": "put-1",
+  "put_item": {
+    "table": "users",
+    "item": {
+      "key": { "partition_key": "user#123", "sort_key": "settings" },
+      "attributes": { "field1": "value1", "field2": 123 }
+    }
+  }
+}
+{
+  "correlation_id": "put-2",
+  "put_item": {
+    "table": "users",
+    "item": {
+      "key": { "partition_key": "user#123", "sort_key": "address" },
+      "attributes": { "country": "Poland", "city": "Wejherowo" }
+    }
+  }
+}
+{
+  "correlation_id": "update-1",
+  "update_item": {
+    "table": "users",
+    "item": {
+      "key": { "partition_key": "user#123", "sort_key": "settings" },
+      "attributes": { "field1": "new value for field1", "field3": "brand new field" }
+    }
+  }
+}
+{
+  "correlation_id": "get-1",
+  "get_item": {
+    "table": "users",
+    "key": { "partition_key": "user#123", "sort_key": "settings" }
+  }
+}
+{
+  "correlation_id": "query-all",
+  "query": {
+    "table": "users",
+    "partition_key": "user#123",
+    "limit": 10
+  }
+}
+{
+  "correlation_id": "query-range",
+  "query": {
+    "table": "users",
+    "partition_key": "user#123",
+    "limit": 10,
+    "sort_key_range": {
+      "start": { "value": "address", "type": "INCLUSIVE" },
+      "end": { "value": "settings", "type": "EXCLUSIVE" }
+    }
+  }
+}
+{
+  "correlation_id": "delete-1",
+  "delete_item": {
+    "table": "users",
+    "key": { "partition_key": "user#123", "sort_key": "settings" }
+  }
+}
+{
+  "correlation_id": "delete-2",
+  "delete_item": {
+    "table": "users",
+    "key": { "partition_key": "user#123", "sort_key": "address" }
+  }
+}
+{
+  "correlation_id": "get-2",
+  "get_item": {
+    "table": "users",
+    "key": { "partition_key": "user#123", "sort_key": "settings" }
+  }
+}
+{
+  "correlation_id": "txn-1",
+  "transact_write_items": {
+    "items": [
+      {
+        "put": {
+          "table": "accounts",
+          "item": {
+            "key": { "partition_key": "user#1", "sort_key": "account" },
+            "attributes": { "value": 30 }
           }
-         },
-         {
-           "put": {
-             "table": "accounts",
-             "item": {
-               "key": {
-                 "partition_key": "user#2",
-                 "sort_key": "account"
-               },
-               "attributes": {
-                 "value": 70
-               }
-             }
-           }
-         }
-       ]
-     }
-   }
-   EOM
-   ```
+        }
+      },
+      {
+        "put": {
+          "table": "accounts",
+          "item": {
+            "key": { "partition_key": "user#2", "sort_key": "account" },
+            "attributes": { "value": 70 }
+          }
+        }
+      }
+    ]
+  }
+}
+EOM
+```
 
-## Configuration
+</details>
 
-RoxDB can be configured using the following environment variables:
+## 🧩 Core Concepts
 
-| Environment Variable               | Description                                                                                   | Required | Default      |
-|------------------------------------|-----------------------------------------------------------------------------------------------|----------|--------------|
-| `ROXDB_PORT`                       | The port number on which the gRPC server listens for incoming connections.                    | No       | 50501        |
-| `ROXDB_DB_PATH`                    | File system path where RocksDB will store its data files.                                     | No       | /tmp/rocksdb |
-| `ROXDB_TLS_PRIVATE_KEY_PATH`       | Path to the TLS private key file for secure communications. Required when TLS is enabled.     | No*      |              |
-| `ROXDB_TLS_CERTIFICATE_PATH`       | Path to the TLS certificate file. Required when TLS is enabled.                               | No*      |              |
-| `ROXDB_TLS_CERTIFICATE_CHAIN_PATH` | Path to the certificate chain file for TLS validation. Required when using mutual TLS (mTLS). | No**     |              |
-| `ROXDB_OPENTELEMETRY_CONFIG`       | Path to OpenTelemetry configuration file for metrics collection and export.                   | No       |              |
+- **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. Currently, column families are auto-created on first access (including reads — see [ROADMAP.md](ROADMAP.md), item 1.2).
+- **Composite Keys & Ordering:** Every item is addressed by `(partition_key, sort_key)` — both must be non-empty strings and must not contain the internal separator character `U+001F`. Keys are stored in RocksDB as `partition_key + "\u001F" + sort_key` (UTF-8), so `Query` returns items sorted lexicographically by `sort_key` (zero-pad numeric suffixes such as `order#0001` if you want numeric order).
+- **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects). *(Note: JSON list attributes currently fail Kryo serialization — tracked in [ROADMAP.md](ROADMAP.md), item 1.1.)*
+- **Operations ([roxdb.proto](src/main/proto/roxdb.proto)):**
+  - `PutItem`: inserts or completely replaces the item at `(partition_key, sort_key)`.
+  - `UpdateItem`: merges provided attributes into the existing item, or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).
+  - `GetItem`: returns the `Item` or `ItemNotFound`.
+  - `DeleteItem`: deletes a single item by exact key.
+  - `Query`: scans a `partition_key` in ascending `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Pass a positive `limit` (`limit: 0`, the proto3 default, currently returns 0 items — see [ROADMAP.md](ROADMAP.md), item 1.3).
+  - `TransactWriteItems`: applies a list of `put`, `update`, and `delete` writes atomically across one or more tables via RocksDB `TransactionDB`, rolling back all writes on failure.
+- **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key validation failures return `ItemResponse.Errors` on the stream; unexpected/storage errors currently close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata.
 
-\* `ROXDB_TLS_PRIVATE_KEY_PATH` and `ROXDB_TLS_CERTIFICATE_PATH` variables are required when running with TLS enabled.
+## ⚙️ Configuration
 
-\*\* `ROXDB_TLS_CERTIFICATE_CHAIN_PATH` is only required when running mutual authentication using mTLS.
+RoxDB is configured via environment variables:
+
+| Environment Variable               | Description                                                                                             | Required | Default        |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------- | -------- | -------------- |
+| `ROXDB_PORT`                       | Port on which the gRPC server listens (`1`–`65535`).                                                    | No       | `50051`        |
+| `ROXDB_DB_PATH`                    | Directory where RocksDB stores its data files (created automatically if missing).                       | No       | `/tmp/rocksdb` |
+| `ROXDB_TLS_PRIVATE_KEY_PATH`       | Path to PEM TLS private key file. Required when TLS is enabled.                                         | No\*     | —              |
+| `ROXDB_TLS_CERTIFICATE_PATH`       | Path to PEM TLS server certificate file. Required when TLS is enabled.                                  | No\*     | —              |
+| `ROXDB_TLS_CERTIFICATE_CHAIN_PATH` | Path to PEM CA/trust chain file used to verify client certificates. Enables mutual TLS (`REQUIRE`).     | No\*\*   | —              |
+| `ROXDB_OPENTELEMETRY_CONFIG`       | Path to the OpenTelemetry YAML configuration file for exporting RocksDB metrics over OTLP gRPC.         | No       | —              |
+
+\* `ROXDB_TLS_PRIVATE_KEY_PATH` and `ROXDB_TLS_CERTIFICATE_PATH` must either both be set (enables TLS) or both be empty (runs plaintext).
+
+\*\* `ROXDB_TLS_CERTIFICATE_CHAIN_PATH` requires both TLS certificate and private key paths to be set; when provided, mTLS client authentication is required.
 
 ### Example Configuration
 
@@ -242,7 +282,7 @@ RoxDB can be configured using the following environment variables:
 export ROXDB_PORT=8080
 export ROXDB_DB_PATH=/data/roxdb
 
-# TLS configuration
+# TLS / mTLS configuration
 export ROXDB_TLS_PRIVATE_KEY_PATH=/etc/roxdb/tls/private.key
 export ROXDB_TLS_CERTIFICATE_PATH=/etc/roxdb/tls/certificate.crt
 export ROXDB_TLS_CERTIFICATE_CHAIN_PATH=/etc/roxdb/tls/chain.crt
@@ -251,14 +291,16 @@ export ROXDB_TLS_CERTIFICATE_CHAIN_PATH=/etc/roxdb/tls/chain.crt
 export ROXDB_OPENTELEMETRY_CONFIG=/etc/roxdb/otel-config.yaml
 ```
 
-When `ROXDB_OPENTELEMETRY_CONFIG` is set, it must point to a valid yaml file:
+### OpenTelemetry YAML Schema
+
+When `ROXDB_OPENTELEMETRY_CONFIG` is set, it must point to a YAML file with the following fields (keep both `tickers` and `histograms` lists present, e.g. `[]` if unused — see [ROADMAP.md](ROADMAP.md), item 1.6):
 
 ```yaml
 # gRPC OTLP endpoint for sending metrics
 otlpEndpoint: http://localhost:4317
-# interval at which collect metrics, in seconds
+# Metric export interval in seconds
 interval: 1
-# list of org.rocksdb.TickerType or "*" for all tickers (beware RocksDB has 200+ tickers)
+# List of org.rocksdb.TickerType names, or ["*"] for all (200+ tickers)
 tickers:
   - "NUMBER_KEYS_WRITTEN"
   - "NUMBER_KEYS_READ"
@@ -267,7 +309,7 @@ tickers:
   - "NO_FILE_OPENS"
   - "NO_FILE_ERRORS"
   - "STALL_MICROS"
-# list of org.rocksdb.HistogramType or "*" for all histograms (beware RocksDB has 60+ histograms)
+# List of org.rocksdb.HistogramType names, or ["*"] for all (60+ histograms)
 histograms:
   - "DB_GET"
   - "DB_WRITE"
@@ -277,77 +319,63 @@ histograms:
   - "MANIFEST_FILE_SYNC_MICROS"
 ```
 
-## Building the project locally
+## ☸️ Kubernetes Deployment
+
+Ready-to-run Minikube/Kubernetes manifests — including a `StatefulSet`, `PersistentVolumeClaim`, self-signed TLS setup, OpenTelemetry Collector, and Prometheus — are documented in [kubernetes/README.md](kubernetes/README.md).
+
+## 🛠️ Building Locally
 
 ### Prerequisites
 
-* Java 21 or later
-* Gradle
-* Protocol Buffer Compiler (`protoc`)
-* Docker engine
+- **Java 21+** (Gradle and `protoc` are downloaded automatically by `./gradlew`)
+- **Docker** (optional, for running containers)
 
-### Installation
+### Build & Run
 
-1. **Clone the repository:**
+```bash
+# 1. Clone the repository
+git clone git@github.com:lukaszbudnik/roxdb.git
+cd roxdb
 
-   ```bash
-   git clone git@github.com:lukaszbudnik/roxdb.git
-   cd roxdb
-   ```
+# 2. Format (Google Java Style) and build (protos, Spotless check, JUnit tests, JaCoCo, shadow JAR)
+./gradlew spotlessApply
+./gradlew build
 
-2. **Build the project:**
+# 3. Start the RoxDB server
+java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
 
-   ```bash
-   ./gradlew build
-   ```
+# Or override port and DB path
+ROXDB_PORT=50052 ROXDB_DB_PATH=/data/roxdb java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
+```
 
-3. **Start the RoxDB Java app:**
+### Building the Docker Image Locally
 
-   ```bash
-   # Run with defaults
-   java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
-   # Run with custom port
-   ROXDB_PORT=50052 java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
-   # Run with custom db path
-   ROXDB_DB_PATH=/data/roxdb java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
-   # Run with both custom port and db path
-   ROXDB_PORT=50052 ROXDB_DB_PATH=/data/roxdb java -jar build/libs/roxdb-1.0-SNAPSHOT-all.jar
-   ```
+The [Dockerfile](Dockerfile) packages the shadow JAR built in `build/libs/roxdb-1.0-SNAPSHOT-all.jar`:
 
-4. **Or build and start the RoxDB local container:**
+```bash
+docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT -t roxdb .
+docker run -d -p 50051:50051 roxdb
+```
 
-   ```bash
-   # Build the Docker image and pass ROXDB_VERSION build argument
-   docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT -t roxdb .
-   # Run with default db path
-   docker run -P roxdb
-   # Run with custom db path/volume
-   docker run -P -e ROXDB_DB_PATH=/data/roxdb roxdb
-   ```
+**Platform caveat:** [build.gradle.kts](build.gradle.kts) currently selects the `rocksdbjni` native classifier based on the host OS (`linux64`, `osx`, or `win64`). Running `./gradlew build && docker build` on **Linux** works out of the box, while on **macOS or Windows** it currently bundles non-Linux native libraries into the Linux container (tracked in [ROADMAP.md](ROADMAP.md), item 1.5). On macOS/Windows, pull the prebuilt multi-arch image (`ghcr.io/lukaszbudnik/roxdb:edge`) instead.
 
-## Contributing
+## 🗺️ Roadmap
 
-Contributions are welcome! Please follow these steps:
+Planned correctness fixes, API enhancements, observability improvements, benchmarks, and backlog ideas are tracked in [ROADMAP.md](ROADMAP.md). Feedback and pull requests are welcome.
 
-1. Fork the repository.
-2. Create a new branch for your feature or bug fix.
-3. Format the code to comply with Google Java Style.
-4. Commit your changes.
-5. Push to your branch.
-6. Submit a pull request.
+## 🤝 Contributing
 
-## License
+Contributions — human-written or AI-assisted — are welcome!
 
-This project is licensed under the Apache 2.0 License. See the `LICENSE` file for details.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local build/test/formatting commands and CI coverage gates, and [AGENTS.md](AGENTS.md) for a concise repo map and checklist tailored for coding agents.
+
+## 📄 License
+
+This project is licensed under the Apache 2.0 License. See [LICENSE](LICENSE) for details.
 
 ## Acknowledgments
 
-* [RocksDB](https://rocksdb.org/)
-* [gRPC](https://grpc.io/)
-* [Amazon Q](https://aws.amazon.com/amazon-q/)
-* [Google Gemini](https://gemini.google.com)
-
-## Future Work
-
-* Future features or improvements: delete by partition, global secondary indexes.
-* Improve performance and scalability.
+- [RocksDB](https://rocksdb.org/)
+- [gRPC](https://grpc.io/)
+- [OpenTelemetry](https://opentelemetry.io/)
+- Early prototype exploration assisted by [Amazon Q](https://aws.amazon.com/amazon-q/) and [Google Gemini](https://gemini.google.com)

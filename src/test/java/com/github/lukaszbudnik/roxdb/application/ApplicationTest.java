@@ -23,14 +23,14 @@ class ApplicationTest {
     Path metricsConfig = tempDir.resolve("metrics.yaml");
     String metricsConfigContent =
         """
-            otlpEndpoint: http://localhost:4317
-            interval: 10
-            tickers:
-             - "AAA"
-             - "BBB"
-            histograms:
-             - "*"
-            """;
+        otlpEndpoint: http://localhost:4317
+        interval: 10
+        tickers:
+         - "AAA"
+         - "BBB"
+        histograms:
+         - "*"
+        """;
 
     Path dbPath = tempDir.resolve("rocksdb");
 

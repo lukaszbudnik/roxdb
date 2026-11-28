@@ -1,13 +1,12 @@
-# Use Amazon Corretto 21 headless as the base image
-FROM public.ecr.aws/amazoncorretto/amazoncorretto:21-al2023-headless
+# Use BellSoft Liberica OpenJRE 21 (Debian) as the base image
+FROM ghcr.io/bell-sw/liberica-openjre-debian:21
 
 # Define build argument for JAR version
 ARG ROXDB_VERSION=1.0-SNAPSHOT
 
-RUN dnf upgrade -y && \
-    dnf install -y shadow-utils && \
-    dnf clean all && \
-    rm -rf /var/cache/dnf
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
+    rm -rf /var/lib/apt/lists/*
 
 # Set working directory
 WORKDIR /app

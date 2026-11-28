@@ -147,10 +147,9 @@ class ConfigurationValidatorTest {
 
     ConfigurationValidator validator = new ConfigurationValidator();
 
-    assertDoesNotThrow(
-        () ->
-            validator.validateTLSConfiguration(
-                certPath.toString(), keyPath.toString(), chainPath.toString()));
+    assertDoesNotThrow(() ->
+        validator.validateTLSConfiguration(
+            certPath.toString(), keyPath.toString(), chainPath.toString()));
   }
 
   @Test

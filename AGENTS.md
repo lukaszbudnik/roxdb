@@ -45,7 +45,7 @@ src/main/java/com/github/lukaszbudnik/roxdb/
 src/test/java/com/github/lukaszbudnik/roxdb/        # JUnit tests mirroring main packages
 kubernetes/                                         # Minikube/K8s manifests (RoxDB, OTel, Prometheus)
 build.gradle.kts & gradle/libs.versions.toml        # Build config & version catalog
-Dockerfile                                          # Amazon Corretto 21 container image
+Dockerfile                                          # BellSoft Liberica OpenJRE 21 container image
 ROADMAP.md                                          # Authoritative list of planned tasks & acceptance criteria
 ```
 

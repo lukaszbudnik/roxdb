@@ -45,9 +45,13 @@ updates:
           - "minor"
           - "patch"
 
-  # Maintain dependencies for Docker image
+  # Maintain dependencies for Docker image (stay on Java 21 LTS)
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "monthly"
       time: "05:00"
+    ignore:
+      - dependency-name: "*"
+        update-types:
+          - "version-update:semver-major"

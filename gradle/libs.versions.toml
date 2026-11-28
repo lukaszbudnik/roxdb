@@ -1,5 +1,5 @@
 [versions]
-rocksdb = "10.10.1.1"
+rocksdb = "11.8.1"
 kryo = "5.7.1"
 commons-io = "2.22.0"
 protobuf = "4.36.2"

@@ -1,86 +1,41 @@
-# AGENTS.md — Guide for Coding Agents
+# Agent Engineering Rules — roxdb
 
-This repository welcomes AI-assisted and AI-generated pull requests. Follow this guide to produce clean, accurate, mergeable PRs on the first try.
-
-## Project Overview
-
-RoxDB is a single-node, DynamoDB-like key-value and range-query server built on **RocksDB (`TransactionDB`)** over **gRPC**, with optional **TLS/mTLS**, **OpenTelemetry** metrics export (RocksDB statistics), and **Kubernetes** manifests.
-
-- **Language / Runtime:** Java 21 (compiled with Gradle Wrapper `./gradlew`, dependency versions in `gradle/libs.versions.toml`).
-- **Storage Engine:** RocksDB (`org.rocksdb:rocksdbjni`) using `TransactionDB`. Each logical table maps to a RocksDB Column Family. Composite keys are stored as UTF-8 bytes: `partitionKey + '\u001F' + sortKey`.
-- **Serialization:** Item attributes (`Map<String, Object>`) are currently serialized with Kryo in `SerDeUtils.java`.
-- **API:** Protocol Buffers schema in `src/main/proto/roxdb.proto`. Currently exposes a single bidirectional streaming RPC: `RoxDB.ProcessItems(stream ItemRequest) returns (stream ItemResponse)`, supporting `PutItem`, `UpdateItem`, `GetItem`, `DeleteItem`, `Query`, and `TransactWriteItems`, plus gRPC Health Checking (`grpc.health.v1.Health`) and Server Reflection (`ProtoReflectionServiceV1`).
+Single-node, DynamoDB-like key-value and range-query server built on RocksDB (`TransactionDB`) over gRPC in Java 21 (Gradle, Protocol Buffers, Kryo, optional TLS/mTLS, OpenTelemetry OTLP metrics, Docker, Kubernetes).
 
 ## Repository Map
 
-```text
-src/main/proto/roxdb.proto                          # gRPC service & message definitions
-src/main/java/com/github/lukaszbudnik/roxdb/
-├── application/
-│   ├── Application.java                            # Main entrypoint & wiring
-│   ├── RoxDBConfig.java                            # Config record
-│   ├── EnvironmentConfigReader.java                # Reads ROXDB_* env vars (default port 50051)
-│   ├── ConfigurationValidator.java                 # Validates port, dbPath, TLS, OTel config file
-│   └── ShutdownManager.java                        # JVM shutdown hook (gRPC, RocksDB, OTel)
-├── grpc/
-│   ├── RoxDBServer.java                            # gRPC server setup, TLS/mTLS, health, reflection
-│   ├── RoxDBGrpcService.java                       # ProcessItems bidirectional stream handler
-│   ├── HealthService.java                          # gRPC Health v1 implementation
-│   └── ProtoUtils.java                             # Protobuf Struct/Key/SortKeyRange ↔ model mapping
-├── rocksdb/
-│   ├── RoxDB.java                                  # Storage interface
-│   ├── RoxDBImpl.java                              # RocksDB TransactionDB implementation
-│   ├── TransactionContext.java                     # Transactional put/update/delete/get
-│   ├── TransactionOperations.java                  # Functional callback for executeTransaction
-│   ├── SerDeUtils.java                             # Key & attribute serialization
-│   ├── KeyValidator.java                           # Key validation (non-empty, no U+001F separator)
-│   └── Item.java, Key.java, SortKeyRange.java, RangeBoundary.java, RangeType.java, ValidationResult.java
-└── metrics/
-    ├── MetricsConfig.java                          # YAML config record
-    ├── MetricsConfigReader.java                    # Jackson YAML loader
-    ├── MetricsConfigProcessor.java                 # Maps ticker/histogram names or "*"
-    ├── MetricsExporterFactory.java                 # Factory interface
-    ├── OtlpMetricsExporterFactory.java             # OTLP gRPC MetricExporter & Meter setup
-    └── RocksDBMetricsCollector.java                # Registers OTel gauges from RocksDB Statistics
-src/test/java/com/github/lukaszbudnik/roxdb/        # JUnit tests mirroring main packages
-kubernetes/                                         # Minikube/K8s manifests (RoxDB, OTel, Prometheus)
-build.gradle.kts & gradle/libs.versions.toml        # Build config & version catalog
-Dockerfile                                          # BellSoft Liberica OpenJRE 21 container image
-ROADMAP.md                                          # Authoritative list of planned tasks & acceptance criteria
-```
+- `src/main/proto/roxdb.proto` — gRPC service (`RoxDB.ProcessItems`) and Protobuf v1 schema (`com.github.lukaszbudnik.roxdb.v1`)
+- `src/main/java/com/github/lukaszbudnik/roxdb/application/` — entrypoint (`Application`), `ROXDB_*` env config (`EnvironmentConfigReader`, default port `50051`), validation (`ConfigurationValidator`), shutdown hook (`ShutdownManager`)
+- `src/main/java/com/github/lukaszbudnik/roxdb/grpc/` — gRPC server with TLS/mTLS, health & reflection (`RoxDBServer`, `HealthService`), bidirectional stream handler (`RoxDBGrpcService`), Protobuf `Struct`/range mapping (`ProtoUtils`)
+- `src/main/java/com/github/lukaszbudnik/roxdb/rocksdb/` — `RoxDB` interface, `TransactionDB` implementation (`RoxDBImpl`, 1 Column Family per table, composite key `partitionKey + '\u001F' + sortKey`), `TransactionContext`, Kryo `SerDeUtils`, `KeyValidator`, and domain records
+- `src/main/java/com/github/lukaszbudnik/roxdb/metrics/` — YAML OTel config reader/processor (`MetricsConfig*`), OTLP gRPC exporter (`OtlpMetricsExporterFactory`), and RocksDB `Statistics` gauge collector (`RocksDBMetricsCollector`)
+- `src/test/java/com/github/lukaszbudnik/roxdb/` — JUnit unit, in-process gRPC, TLS/mTLS, metrics, and RocksDB tests mirroring main packages
+- `build.gradle.kts`, `gradle/libs.versions.toml` — Java 21 target, Protobuf/gRPC codegen, Spotless (`googleJavaFormat`), JaCoCo XML report, Shadow fat JAR, and centralized dependency versions
+- `Dockerfile`, `kubernetes/` — BellSoft Liberica OpenJRE 21 Debian container image (`ghcr.io/bell-sw/liberica-openjre-debian:21`) and Minikube/K8s manifests (RoxDB `StatefulSet`, OTel Collector, Prometheus)
+- `.github/workflows/` — `gradle.yml` (`Java Build and Test` + JaCoCo PR gate), `docker-image.yml` (`Docker Image Build`), `docker-publish.yml`, `automerge.yml`
+- `ROADMAP.md` — prioritized backlog with acceptance criteria and work log
 
-## Build, Format, and Test Commands
+## Non-Negotiable Principles
 
-Always run these commands from the repository root before finishing a task:
+1. **Backward compatibility first:** Existing `ROXDB_*` environment variables, OpenTelemetry YAML config schema, `src/main/proto/roxdb.proto` wire format (never renumber or change types of existing fields; keep `ProcessItems` compatible), and on-disk RocksDB key/value layout must keep working with zero surprises for operators. Any unavoidable behavioral or serialization change must provide an explicit config escape hatch or documented migration/operator steps in `README.md`.
+2. **Java 21 target, version catalog & no generated-code edits:** Target Java 21 (`build.gradle.kts`, CI, and `Dockerfile`). Add or bump dependencies in `gradle/libs.versions.toml` rather than hardcoding versions in `build.gradle.kts`. Never edit generated Protobuf/gRPC stubs under `build/generated/source/proto/`.
+3. **Storage integrity, concurrency & JNI resource safety:** Close every native RocksDB JNI object (`Options`, `DBOptions`, `ReadOptions`, `WriteOptions`, `RocksIterator`, `Transaction`, `ColumnFamilyHandle`, `Statistics`, `TransactionDB`) deterministically (prefer `try`-with-resources). Preserve thread safety across concurrent gRPC worker threads (serialization, column-family handles, atomic read-modify-write updates, health status). Keep the host-OS `rocksdbjni` classifier selection in `build.gradle.kts` in mind when touching Gradle or `Dockerfile`.
+4. **One logical change per PR:** Never bundle unrelated refactors. Always sync `main` before creating a feature/fix branch (`feat/`, `fix/`, `perf/`, `ci/`, `docs/`, `chore/`). Use Conventional Commits. Never commit directly to `main`.
+5. **Clean working tree:** Never commit generated build outputs, local RocksDB data directories, or stray temp files (`build/`, `.gradle/`, `/tmp/rocksdb`).
 
-```bash
-# 1. Apply Google Java Style formatting
-./gradlew spotlessApply
+## Mandatory Verification Gates
 
-# 2. Run full build: proto generation, spotlessCheck, tests, JaCoCo report, shadow JAR
-./gradlew build
-```
+Run all applicable checks before finishing any code change:
 
-Useful targeted commands while iterating:
+1. `./gradlew spotlessCheck` — zero Google Java Style violations (auto-format with `./gradlew spotlessApply`)
+2. `./gradlew build` — generates Protobuf/gRPC stubs, compiles for Java 21, runs `spotlessCheck`, passes all JUnit tests, generates JaCoCo XML report, and builds the Shadow fat JAR (`build/libs/roxdb-1.0-SNAPSHOT-all.jar`)
+3. Verify JaCoCo coverage satisfies CI gates (**>= 80% overall** and **>= 60% changed files**; generated `com.github.lukaszbudnik.roxdb.v1` classes excluded) in `build/reports/jacoco/test/jacocoTestReport.xml`
+4. If `Dockerfile`, `build.gradle.kts`, `Application`/`ShutdownManager`, or packaging changed: verify the Docker image builds cleanly (`docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT --file Dockerfile --tag roxdb:latest .`); on Linux hosts (or once multi-stage Docker build from Roadmap `1.5` lands), also verify container startup and `SIGTERM` graceful shutdown
+5. If `kubernetes/` manifests changed: validate YAML/Kubernetes schema (`kubectl apply --dry-run=client` where available)
+6. Update `README.md` (API/`grpcurl` examples, env vars, current limitations, or operator notes) and `ROADMAP.md` (acceptance checkboxes, status icon, and **Work log** row) for roadmap work
 
-```bash
-./gradlew test                                      # Run all JUnit tests + JaCoCo XML report
-./gradlew test --tests '*RoxDBImplTest'             # Run a single test class
-./gradlew spotlessCheck                             # Verify formatting without modifying files
-```
+## Required CI Checks on `main`
 
-## Important Gotchas
-
-- **Never edit generated code:** Protobuf and gRPC stubs under `build/generated/source/proto/` are generated by Gradle from `src/main/proto/roxdb.proto`.
-- **Dependency versions live in `gradle/libs.versions.toml`:** Add new dependencies there rather than hardcoding versions in `build.gradle.kts`.
-- **RocksDB JNI native objects must be closed:** Any `Options`, `DBOptions`, `ReadOptions`, `WriteOptions`, `RocksIterator`, `Transaction`, `ColumnFamilyHandle`, `Statistics`, or `TransactionDB` allocates native C++ memory and should be closed (prefer `try`-with-resources).
-- **RocksDB native classifier in `build.gradle.kts`:** Currently selected from the host OS (`osx`, `win64`, `linux64`). Keep that in mind when touching `build.gradle.kts` or `Dockerfile`.
-- **Coverage gate in CI:** `.github/workflows/gradle.yml` enforces **≥80% overall** and **≥60% changed-files** JaCoCo coverage. Generated `com.github.lukaszbudnik.roxdb.v1` classes are excluded.
-- **Proto backward compatibility:** Do not renumber or change types of existing fields in `src/main/proto/roxdb.proto`.
-
-## PR Checklist
-
-1. Pick one `⬜ todo` item from `ROADMAP.md` (or fix one focused bug) — avoid unrelated refactors.
-2. Verify every acceptance criterion in `ROADMAP.md` with automated JUnit tests.
-3. Update `README.md` if public behavior, defaults, proto APIs, or commands changed, and update `ROADMAP.md` (checkboxes, status, Work log) if completing a roadmap item.
-4. Run `./gradlew spotlessApply && ./gradlew build` and ensure everything passes with zero failures.
+- `Java Build and Test` (`.github/workflows/gradle.yml` — runs `./gradlew build` on Corretto JDK 21 and enforces JaCoCo >= 80% overall / >= 60% changed files)
+- `Docker Image Build` (`.github/workflows/docker-image.yml` — runs `./gradlew build` and builds `Dockerfile`)
+- CodeQL analysis (`Analyze (java-kotlin)` and `Analyze (actions)`)

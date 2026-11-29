@@ -37,11 +37,11 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Add the Spotless Gradle plugin with `googleJavaFormat()` so `./gradlew spotlessApply` formats code and `./gradlew check` enforces Google Java Style in CI.
 - Add `CONTRIBUTING.md` explaining the PR workflow, how to pick items from [ROADMAP.md](ROADMAP.md), local build/test/format/coverage commands, and PR expectations.
 - Add `AGENTS.md` giving coding agents a concise repo map, build/test commands, invariants (e.g. proto backward compatibility, RocksDB resource cleanup, JaCoCo thresholds), and PR checklist.
-- Add a lightweight `.github/PULL_REQUEST_TEMPLATE.md` with checkboxes for roadmap item ID, acceptance criteria, `./gradlew build`, and optional AI-tools-used note.
+- Add a lightweight `.github/pull_request_template.md` with checkboxes for roadmap item ID, acceptance criteria, `./gradlew build`, and optional AI-tools-used note.
 
 **Acceptance criteria:**
 - [x] `./gradlew check` fails on Google Java Style violations and `./gradlew spotlessApply` fixes them automatically.
-- [x] `CONTRIBUTING.md`, `AGENTS.md`, and `.github/PULL_REQUEST_TEMPLATE.md` exist and are linked from [README.md](README.md).
+- [x] `CONTRIBUTING.md`, `AGENTS.md`, and `.github/pull_request_template.md` exist and are linked from [README.md](README.md).
 - [x] Existing codebase passes `./gradlew build` cleanly after formatting is enabled.
 
 ---
@@ -277,5 +277,6 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 |------|------|--------|-------------|
 | 2026-11-28 | — | Roadmap created after project review | — |
 | 2026-11-28 | 0.1 | README reworked: accurate current-state positioning, AI-assisted PRs welcome callout, Mermaid architecture diagram, honest limitations & comparison table, Core Concepts, concise Quick Start + collapsible full demo, fixed `ROXDB_PORT` default (`50051`) and local Docker caveat | — |
-| 2026-11-28 | 0.2 | Added Spotless Google Java Format enforcement in `build.gradle.kts`, `CONTRIBUTING.md`, `AGENTS.md`, and `.github/PULL_REQUEST_TEMPLATE.md` | — |
+| 2026-11-28 | 0.2 | Added Spotless Google Java Format enforcement in `build.gradle.kts`, `CONTRIBUTING.md`, `AGENTS.md`, and `.github/pull_request_template.md` | — |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (Gradle, GitHub Actions, Docker) and added Dependabot auto-merge workflow matching `migrator` | — |
+| 2026-11-29 | 0.2 | Standardized `AGENTS.md`, `.agents/skills/implement-roadmap-item/SKILL.md`, and `.github/pull_request_template.md` across repos (Java 21/Gradle + Docker verification gates) | `chore/agents-skill-and-pr-template` |

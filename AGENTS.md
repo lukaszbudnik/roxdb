@@ -13,7 +13,7 @@ Single-node, DynamoDB-like key-value and range-query server built on RocksDB (`T
 - `build.gradle.kts`, `gradle/libs.versions.toml` — Java 21 target, Protobuf/gRPC codegen, Spotless (`googleJavaFormat`), JaCoCo XML report, Shadow fat JAR, and centralized dependency versions
 - `Dockerfile`, `kubernetes/` — BellSoft Liberica OpenJRE 21 Debian container image (`ghcr.io/bell-sw/liberica-openjre-debian:21`) and Minikube/K8s manifests (RoxDB `StatefulSet`, OTel Collector, Prometheus)
 - `.github/workflows/` — `gradle.yml` (`Java Build and Test` + JaCoCo PR gate), `docker-image.yml` (`Docker Image Build`), `docker-publish.yml`, `automerge.yml`
-- `ROADMAP.md` — prioritized backlog with acceptance criteria and work log
+- `ROADMAP.md` — prioritized backlog with acceptance criteria and inline `✅ (YYYY-MM-DD)` status
 
 ## Non-Negotiable Principles
 
@@ -32,7 +32,7 @@ Run all applicable checks before finishing any code change:
 3. Verify JaCoCo coverage satisfies CI gates (**>= 80% overall** and **>= 60% changed files**; generated `com.github.lukaszbudnik.roxdb.v1` classes excluded) in `build/reports/jacoco/test/jacocoTestReport.xml`
 4. If `Dockerfile`, `build.gradle.kts`, `Application`/`ShutdownManager`, or packaging changed: verify the Docker image builds cleanly (`docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT --file Dockerfile --tag roxdb:latest .`); on Linux hosts (or once multi-stage Docker build from Roadmap `1.5` lands), also verify container startup and `SIGTERM` graceful shutdown
 5. If `kubernetes/` manifests changed: validate YAML/Kubernetes schema (`kubectl apply --dry-run=client` where available)
-6. Update `README.md` (API/`grpcurl` examples, env vars, current limitations, or operator notes) and `ROADMAP.md` (acceptance checkboxes, status icon, and **Work log** row) for roadmap work
+6. Update `README.md` (API/`grpcurl` examples, env vars, current limitations, or operator notes) and `ROADMAP.md` (acceptance checkboxes and inline heading status `✅ (YYYY-MM-DD)`) for roadmap work
 
 ## Required CI Checks on `main`
 

@@ -1,15 +1,15 @@
-# roxdb roadmap & work log
+# roxdb roadmap
 
 Living document tracking planned improvements. Items are addressed top to bottom.
 Each item has: **Problem**, **Proposal**, **Acceptance criteria**, and a **Status**.
 
-Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
+Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ parked
 
 ---
 
 ## Phase 0 — README rework (visibility & contributor readiness)
 
-### 0.1 Reposition the project & welcome AI-assisted PRs ✅
+### 0.1 Reposition the project & welcome AI-assisted PRs ✅ (2026-11-28)
 
 **Problem:** [README.md](README.md) currently reads like a 2024 AI code-generation demo ("Code Generation with Amazon Q", "Consultation with Google Gemini") rather than a focused database project, buries the architecture behind a 150-line `grpcurl` snippet, has factual inaccuracies (`ROXDB_PORT` default listed as `50501` instead of `50051`, missing step `3.` in Getting Started, Gradle/`protoc` listed as manual prerequisites despite `./gradlew`, duplicate `correlation_id: "123"` in examples), and offers only two vague bullets under Future Work.
 
@@ -29,7 +29,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - [x] Architecture diagram and honest comparison table are present and factually verified.
 - [x] README links directly to [ROADMAP.md](ROADMAP.md) and [kubernetes/README.md](kubernetes/README.md).
 
-### 0.2 Contributor & AI-agent guardrails (`CONTRIBUTING.md`, `AGENTS.md`, formatting CI) ✅
+### 0.2 Contributor & AI-agent guardrails (`CONTRIBUTING.md`, `AGENTS.md`, formatting CI) ✅ (2026-11-29)
 
 **Problem:** [README.md](README.md) asks contributors to *"Format the code to comply with Google Java Style"*, but [build.gradle.kts](build.gradle.kts) has no formatter or linter configured — leaving humans and AI agents with no automated way to verify style. There is also no `CONTRIBUTING.md` or `AGENTS.md` documenting local test commands, architecture boundaries, or CI gates (like the existing JaCoCo 80% overall / 60% changed-files check in [.github/workflows/gradle.yml](.github/workflows/gradle.yml)).
 
@@ -48,7 +48,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness & thread-safety fixes
 
-### 1.1 Fix Kryo thread-safety & missing collection registrations ✅
+### 1.1 Fix Kryo thread-safety & missing collection registrations ✅ (2026-12-08)
 
 **Problem:** [SerDeUtils.java](src/main/java/com/github/lukaszbudnik/roxdb/rocksdb/SerDeUtils.java) shares a single `static final Kryo` instance across all gRPC worker threads, even though Kryo is not thread-safe — concurrent requests can corrupt attribute payloads or throw `KryoException`. In addition, Kryo 5 defaults to `registrationRequired = true` and only `HashMap.class` is registered: any item containing a JSON array (`ArrayList` produced by `ProtoUtils.valueToObject`) fails serialization at runtime (`Class is not registered: java.util.ArrayList`).
 
@@ -268,16 +268,3 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 | B9 | Slimmer container image (`jlink`) | Build a custom minimal JRE with `jlink` (or distroless/alpine runtime) to significantly reduce Docker image footprint. |
 | B10 | Per-table metrics & storage stats | Export read/write/latency metrics per table and RocksDB `rocksdb.estimate-num-keys` / SST size per column family. |
 | B11 | `TransactGetItems` | Atomic multi-key / multi-table snapshot reads using RocksDB `Snapshot`. |
-
----
-
-## Work log
-
-| Date | Item | Change | PR / commit |
-|------|------|--------|-------------|
-| 2026-11-28 | — | Roadmap created after project review | — |
-| 2026-11-28 | 0.1 | README reworked: accurate current-state positioning, AI-assisted PRs welcome callout, Mermaid architecture diagram, honest limitations & comparison table, Core Concepts, concise Quick Start + collapsible full demo, fixed `ROXDB_PORT` default (`50051`) and local Docker caveat | — |
-| 2026-11-28 | 0.2 | Added Spotless Google Java Format enforcement in `build.gradle.kts`, `CONTRIBUTING.md`, `AGENTS.md`, and `.github/pull_request_template.md` | — |
-| 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (Gradle, GitHub Actions, Docker) and added Dependabot auto-merge workflow matching `migrator` | — |
-| 2026-11-29 | 0.2 | Standardized `AGENTS.md`, `.agents/skills/implement-roadmap-item/SKILL.md`, and `.github/pull_request_template.md` across repos (Java 21/Gradle + Docker verification gates) | `chore/agents-skill-and-pr-template` |
-| 2026-12-08 | 1.1 | Per-thread Kryo; ArrayList registered after HashMap | `fix/kryo-thread-safety-collection-registrations` |

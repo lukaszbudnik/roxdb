@@ -19,4 +19,9 @@
 - [ ] Follows [`AGENTS.md`](AGENTS.md) rules (single logical change, no unrelated refactors, native RocksDB resources closed)
 - [ ] All acceptance criteria in [`ROADMAP.md`](ROADMAP.md) satisfied and covered by JUnit tests (meets CI JaCoCo >= 80% overall / >= 60% changed-files thresholds)
 - [ ] Local quality gates passed (`./gradlew spotlessCheck`, `./gradlew build`, and `docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT --file Dockerfile --tag roxdb:latest .` if Docker/build/packaging changed)
-- [ ] Documentation updated (`README.md` and `ROADMAP.md` status + Work log)
+- [ ] Documentation updated (`README.md` and `ROADMAP.md` checkboxes + `✅ (YYYY-MM-DD)` status)
+
+## Development & Verification Metrics *(optional — recommended for AI agents)*
+
+<!-- Paste output of: python3 .agents/skills/implement-roadmap-item/scripts/collect_dev_metrics.py report -->
+<!-- Captures wall-clock time, ./gradlew verification rounds, JUnit/JaCoCo results, diff footprint, and (when exposed by runtime) token usage. -->

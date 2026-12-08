@@ -6,17 +6,22 @@ import com.esotericsoftware.kryo.io.Output;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 
 public class SerDeUtils {
-  private static final Kryo kryo;
+  // Kryo is not thread-safe: each thread that serializes gets its own instance.
+  private static final ThreadLocal<Kryo> KRYO = ThreadLocal.withInitial(SerDeUtils::newKryo);
   private static final Logger logger = org.slf4j.LoggerFactory.getLogger(SerDeUtils.class);
 
-  static {
-    kryo = new Kryo();
+  private static Kryo newKryo() {
+    Kryo kryo = new Kryo();
+    // Registration order assigns the class IDs stored on disk: append new classes, never reorder.
     kryo.register(HashMap.class);
+    kryo.register(ArrayList.class);
+    return kryo;
   }
 
   public static byte[] serializeKey(Key key) {
@@ -28,7 +33,7 @@ public class SerDeUtils {
     byte[] value = null;
     try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
         Output output = new Output(baos)) {
-      kryo.writeObject(output, item.attributes());
+      KRYO.get().writeObject(output, item.attributes());
       // needs explicit flush
       output.flush();
       value = baos.toByteArray();
@@ -44,7 +49,7 @@ public class SerDeUtils {
   public static Map<String, Object> deserializeAttributes(byte[] value) {
     Map<String, Object> attributes = null;
     try (Input input = new Input(value)) {
-      attributes = kryo.readObject(input, HashMap.class);
+      attributes = KRYO.get().readObject(input, HashMap.class);
     }
     return attributes;
   }

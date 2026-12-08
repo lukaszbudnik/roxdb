@@ -1,10 +1,16 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -78,6 +84,79 @@ class RoxDBImplTest {
 
     Item retrievedItem2 = roxdb.getItem("users", key2);
     Assertions.assertEquals(item2, retrievedItem2);
+  }
+
+  @Test
+  void putGetNestedAttributes() throws RocksDBException {
+    // given
+    Key key = new Key("user123", "nested");
+    Item item = new Item(key, nestedAttributes("hello"));
+
+    // when
+    roxdb.putItem("users", item);
+    Item retrievedItem = roxdb.getItem("users", key);
+
+    // then
+    Assertions.assertEquals(item, retrievedItem);
+  }
+
+  @Test
+  void concurrentPutUpdateGetNestedAttributes() throws Exception {
+    // given
+    int threads = 16;
+    int iterations = 200;
+    // create the table up front: concurrent creation of a new table is ROADMAP item 1.2
+    roxdb.putItem("users", new Item(new Key("setup", "setup"), nestedAttributes("setup")));
+    CountDownLatch start = new CountDownLatch(1);
+    List<String> failures = Collections.synchronizedList(new ArrayList<>());
+    List<Future<?>> workers = new ArrayList<>();
+
+    // when
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      for (int t = 0; t < threads; t++) {
+        // one partition per thread: concurrent updates of one item are ROADMAP item 1.4
+        String partitionKey = "pk" + t;
+        workers.add(
+            executor.submit(() -> {
+              start.await();
+              putUpdateGet(partitionKey, iterations, failures);
+              return null;
+            }));
+      }
+      start.countDown();
+    }
+    for (Future<?> worker : workers) {
+      worker.get();
+    }
+
+    // then
+    Assertions.assertTrue(
+        failures.isEmpty(),
+        () ->
+            failures.size()
+                + " failed operations, first: "
+                + failures.subList(0, Math.min(5, failures.size())));
+  }
+
+  private void putUpdateGet(String partitionKey, int iterations, List<String> failures) {
+    for (int i = 0; i < iterations; i++) {
+      Key key = new Key(partitionKey, "item" + i);
+      Map<String, Object> attributes = nestedAttributes(partitionKey + "-" + i);
+      Map<String, Object> update = new HashMap<>();
+      update.put("extra", nestedAttributes(partitionKey + "-extra-" + i));
+      Map<String, Object> expected = new HashMap<>(attributes);
+      expected.putAll(update);
+      try {
+        roxdb.putItem("users", new Item(key, attributes));
+        roxdb.updateItem("users", new Item(key, update));
+        Item read = roxdb.getItem("users", key);
+        if (read == null || !expected.equals(read.attributes())) {
+          failures.add(key + " read " + read);
+        }
+      } catch (Exception e) {
+        failures.add(key + " threw " + e);
+      }
+    }
   }
 
   @Test
@@ -390,5 +469,33 @@ class RoxDBImplTest {
     Assertions.assertNull(retrievedItem);
     Item retrievedItem2 = roxdb.getItem("users", key2);
     Assertions.assertNull(retrievedItem2);
+  }
+
+  // Builds attributes the way ProtoUtils.structToMap does: HashMap for objects, ArrayList for
+  // lists, Double for numbers. Other Map/List classes are not registered with Kryo.
+  private static Map<String, Object> nestedAttributes(String label) {
+    Map<String, Object> inner = new HashMap<>();
+    inner.put("label", label);
+    inner.put("score", 1.5);
+
+    Map<String, Object> listElement = new HashMap<>();
+    listElement.put("id", label);
+
+    List<Object> list = new ArrayList<>();
+    list.add(label);
+    list.add(7.0);
+    list.add(false);
+    list.add(null);
+    list.add(listElement);
+    list.add(new ArrayList<>(List.of(label, 2.0)));
+
+    Map<String, Object> attributes = new HashMap<>();
+    attributes.put("str", label);
+    attributes.put("num", 42.0);
+    attributes.put("bool", true);
+    attributes.put("nul", null);
+    attributes.put("obj", inner);
+    attributes.put("list", list);
+    return attributes;
   }
 }

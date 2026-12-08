@@ -48,7 +48,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 
 ## Phase 1 — Correctness & thread-safety fixes
 
-### 1.1 Fix Kryo thread-safety & missing collection registrations ⬜
+### 1.1 Fix Kryo thread-safety & missing collection registrations ✅
 
 **Problem:** [SerDeUtils.java](src/main/java/com/github/lukaszbudnik/roxdb/rocksdb/SerDeUtils.java) shares a single `static final Kryo` instance across all gRPC worker threads, even though Kryo is not thread-safe — concurrent requests can corrupt attribute payloads or throw `KryoException`. In addition, Kryo 5 defaults to `registrationRequired = true` and only `HashMap.class` is registered: any item containing a JSON array (`ArrayList` produced by `ProtoUtils.valueToObject`) fails serialization at runtime (`Class is not registered: java.util.ArrayList`).
 
@@ -57,8 +57,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 - Option B (cleaner): Serialize `google.protobuf.Struct` directly using Protobuf wire format (`Struct.toByteArray()` / `Struct.parseFrom()`), removing Kryo entirely and avoiding the `Struct ↔ Map ↔ Kryo` double conversion on the hot path (document storage-format compatibility note if chosen).
 
 **Acceptance criteria:**
-- [ ] Round-trip `PutItem` → `GetItem` with nested maps, lists, strings, numbers, booleans, and `null` passes in both unit and gRPC tests.
-- [ ] Concurrency test: N threads executing parallel `PutItem` / `GetItem` / `UpdateItem` with nested attributes completes with zero exceptions or data corruption.
+- [x] Round-trip `PutItem` → `GetItem` with nested maps, lists, strings, numbers, booleans, and `null` passes in both unit and gRPC tests.
+- [x] Concurrency test: N threads executing parallel `PutItem` / `GetItem` / `UpdateItem` with nested attributes completes with zero exceptions or data corruption.
 
 ### 1.2 Thread-safe column family management & no table creation on reads ⬜
 
@@ -280,3 +280,4 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ done · ⏸️ parked
 | 2026-11-28 | 0.2 | Added Spotless Google Java Format enforcement in `build.gradle.kts`, `CONTRIBUTING.md`, `AGENTS.md`, and `.github/pull_request_template.md` | — |
 | 2026-11-28 | CI | Switched Dependabot to monthly grouped updates (Gradle, GitHub Actions, Docker) and added Dependabot auto-merge workflow matching `migrator` | — |
 | 2026-11-29 | 0.2 | Standardized `AGENTS.md`, `.agents/skills/implement-roadmap-item/SKILL.md`, and `.github/pull_request_template.md` across repos (Java 21/Gradle + Docker verification gates) | `chore/agents-skill-and-pr-template` |
+| 2026-12-08 | 1.1 | Per-thread Kryo; ArrayList registered after HashMap | `fix/kryo-thread-safety-collection-registrations` |

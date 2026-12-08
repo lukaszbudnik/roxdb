@@ -47,7 +47,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, conditional writes, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (Kryo thread-safety & JSON array serialization, unsynchronized Column Family creation, `Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
+- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (unsynchronized Column Family creation, `Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -248,7 +248,7 @@ EOM
 
 - **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. Currently, column families are auto-created on first access (including reads — see [ROADMAP.md](ROADMAP.md), item 1.2).
 - **Composite Keys & Ordering:** Every item is addressed by `(partition_key, sort_key)` — both must be non-empty strings and must not contain the internal separator character `U+001F`. Keys are stored in RocksDB as `partition_key + "\u001F" + sort_key` (UTF-8), so `Query` returns items sorted lexicographically by `sort_key` (zero-pad numeric suffixes such as `order#0001` if you want numeric order).
-- **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects). *(Note: JSON list attributes currently fail Kryo serialization — tracked in [ROADMAP.md](ROADMAP.md), item 1.1.)*
+- **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects, lists). *(Downgrade note: releases before the fix for [ROADMAP.md](ROADMAP.md) item 1.1 cannot read items that contain lists. On such a release, every operation that reads a list item fails with `Status.INTERNAL`: `GetItem` and `UpdateItem` of that item, `update` of it in `TransactWriteItems`, and any `Query` that reaches it. Items without lists keep the same stored bytes, so older releases still read them. Downgrade is safe only if no list item was written. Otherwise, first delete those items with `DeleteItem`, which never reads the stored value, or rewrite them without lists. To recover from a downgrade that already fails, redeploy a release with the fix: it reads both old and new items.)*
 - **Operations ([roxdb.proto](src/main/proto/roxdb.proto)):**
   - `PutItem`: inserts or completely replaces the item at `(partition_key, sort_key)`.
   - `UpdateItem`: merges provided attributes into the existing item, or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).

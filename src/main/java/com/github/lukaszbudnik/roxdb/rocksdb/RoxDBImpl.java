@@ -2,6 +2,7 @@ package com.github.lukaszbudnik.roxdb.rocksdb;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import org.rocksdb.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,7 +20,9 @@ public class RoxDBImpl implements RoxDB {
   private final Map<String, ColumnFamilyHandle> columnFamilies;
   private final DBOptions dbOptions;
   private final TransactionDBOptions transactionDbOptions;
+  // guarded by columnFamilyLock; closed in close()
   private final List<ColumnFamilyHandle> columnFamilyHandles;
+  private final Object columnFamilyLock = new Object();
   private final Statistics statistics;
 
   public RoxDBImpl(String dbPath) throws RocksDBException {
@@ -28,7 +31,7 @@ public class RoxDBImpl implements RoxDB {
     this.dbPath = dbPath;
 
     // Initialize column families
-    this.columnFamilies = new HashMap<>();
+    this.columnFamilies = new ConcurrentHashMap<>();
     this.columnFamilyHandles = new ArrayList<>();
 
     this.statistics = new Statistics();
@@ -76,15 +79,27 @@ public class RoxDBImpl implements RoxDB {
   }
 
   @Override
+  public Optional<ColumnFamilyHandle> getColumnFamily(String tableName) {
+    return Optional.ofNullable(columnFamilies.get(tableName));
+  }
+
+  @Override
   public ColumnFamilyHandle getOrCreateColumnFamily(String tableName) throws RocksDBException {
-    if (!columnFamilies.containsKey(tableName)) {
-      ColumnFamilyDescriptor cfDescriptor = new ColumnFamilyDescriptor(tableName.getBytes());
-      ColumnFamilyHandle cfHandle = db.createColumnFamily(cfDescriptor);
-      columnFamilies.put(tableName, cfHandle);
-      columnFamilyHandles.add(cfHandle);
+    ColumnFamilyHandle existing = columnFamilies.get(tableName);
+    if (existing != null) {
+      return existing;
+    }
+    synchronized (columnFamilyLock) {
+      // re-check: another thread may have created the column family while we waited for the lock
+      ColumnFamilyHandle cfHandle = columnFamilies.get(tableName);
+      if (cfHandle == null) {
+        ColumnFamilyDescriptor cfDescriptor = new ColumnFamilyDescriptor(tableName.getBytes());
+        cfHandle = db.createColumnFamily(cfDescriptor);
+        columnFamilies.put(tableName, cfHandle);
+        columnFamilyHandles.add(cfHandle);
+      }
       return cfHandle;
     }
-    return columnFamilies.get(tableName);
   }
 
   // PutItem operation
@@ -128,7 +143,12 @@ public class RoxDBImpl implements RoxDB {
   // GetItem operation
   @Override
   public Item getItem(String tableName, Key key) throws RocksDBException {
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found: {}", tableName);
+      return null;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
 
     // Convert key to bytes
     byte[] keyBytes = SerDeUtils.serializeKey(key);
@@ -155,7 +175,12 @@ public class RoxDBImpl implements RoxDB {
       String tableName, String partitionKey, int limit, Optional<SortKeyRange> sortKeyRange)
       throws RocksDBException {
     List<Item> results = new ArrayList<>();
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found: {}", tableName);
+      return results;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
 
     Optional<RangeBoundary> startSortKey = Optional.empty();
     if (sortKeyRange.isPresent()) {
@@ -232,7 +257,12 @@ public class RoxDBImpl implements RoxDB {
 
   @Override
   public void deleteItem(String tableName, Key key) throws RocksDBException {
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found, nothing to delete: {}", tableName);
+      return;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
     byte[] keyBytes = SerDeUtils.serializeKey(key);
     db.delete(cfHandle, keyBytes);
     String storageKey = new String(keyBytes, StandardCharsets.UTF_8);
@@ -261,8 +291,10 @@ public class RoxDBImpl implements RoxDB {
   public void close() {
     logger.info("Closing RocksDB instance");
     // Close all column family handles
-    for (ColumnFamilyHandle handle : columnFamilyHandles) {
-      handle.close();
+    synchronized (columnFamilyLock) {
+      for (ColumnFamilyHandle handle : columnFamilyHandles) {
+        handle.close();
+      }
     }
     // Close DB options
     dbOptions.close();

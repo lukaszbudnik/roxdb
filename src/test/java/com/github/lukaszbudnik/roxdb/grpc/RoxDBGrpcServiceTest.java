@@ -1114,4 +1114,252 @@ class RoxDBGrpcServiceTest {
         "When set SortKeyRange must have at least one boundary",
         queryResponse.getErrors().getError(0).getMessage());
   }
+
+  private static final String TABLE_PATTERN_MESSAGE =
+      "Table name must be 3-255 characters and contain only letters, digits, '_', '.', and '-'";
+  private static final String TABLE_RESERVED_MESSAGE = "Table name \"default\" is reserved";
+
+  @Test
+  void putItemWithBlankTableReturnsErrorWithoutCallingRoxDB() throws InterruptedException {
+    // given
+    ItemRequest request = putRequest("put", "");
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "put", TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void putItemWithReservedTableReturnsErrorWithoutCallingRoxDB() throws InterruptedException {
+    // given
+    ItemRequest request = putRequest("put", "Default");
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "put", TABLE_RESERVED_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void transactWriteItemsWithInvalidTableReturnsErrorWithoutCallingRoxDB()
+      throws InterruptedException {
+    // given
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("transact")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(putRequest("unused", "users").getPutItem()))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(putRequest("unused", "ab").getPutItem())))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "transact", TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  private static ItemRequest putRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setPutItem(
+            ItemRequest.PutItem.newBuilder()
+                .setTable(table)
+                .setItem(
+                    Item.newBuilder()
+                        .setKey(Key.newBuilder().setPartitionKey("pk1").setSortKey("sk1"))))
+        .build();
+  }
+
+  // sends the requests on one stream, completes it and returns the responses in arrival order
+  private List<ItemResponse> processItems(ItemRequest... requests) throws InterruptedException {
+    List<ItemResponse> responses = new ArrayList<>();
+    CountDownLatch completed = new CountDownLatch(1);
+    StreamObserver<ItemRequest> requestObserver =
+        asyncStub.processItems(
+            new StreamObserver<ItemResponse>() {
+              @Override
+              public void onNext(ItemResponse itemResponse) {
+                responses.add(itemResponse);
+              }
+
+              @Override
+              public void onError(Throwable throwable) {
+                fail("onError should not be called", throwable);
+              }
+
+              @Override
+              public void onCompleted() {
+                completed.countDown();
+              }
+            });
+    for (ItemRequest request : requests) {
+      requestObserver.onNext(request);
+    }
+    requestObserver.onCompleted();
+    assertTrue(completed.await(5, TimeUnit.SECONDS));
+    return responses;
+  }
+
+  @Test
+  void updateItemWithInvalidTableReturnsErrorWithoutCallingRoxDB() throws InterruptedException {
+    // given
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("update")
+            .setUpdateItem(ItemRequest.UpdateItem.newBuilder().setTable("ab").setItem(validItem()))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "update", TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void deleteItemWithInvalidTableReturnsErrorWithoutCallingRoxDB() throws InterruptedException {
+    // given
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("delete")
+            .setDeleteItem(ItemRequest.DeleteItem.newBuilder().setTable("x y").setKey(validKey()))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "delete", TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void queryWithInvalidTableReturnsErrorWithoutCallingRoxDB() throws InterruptedException {
+    // given
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("query")
+            .setQuery(
+                ItemRequest.Query.newBuilder()
+                    .setTable("Default")
+                    .setPartitionKey("pk1")
+                    .setLimit(10))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertSingleError(responses, "query", TABLE_RESERVED_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void transactWriteItemsReportsEveryInvalidTableInOrderWithoutCallingRoxDB()
+      throws InterruptedException {
+    // given: a valid table between invalid ones, every operation kind
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("transact")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("ab")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("users")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setUpdate(
+                                ItemRequest.UpdateItem.newBuilder()
+                                    .setTable("Default")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("x y")
+                                    .setKey(validKey()))))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertErrors(
+        responses,
+        "transact",
+        TABLE_PATTERN_MESSAGE,
+        TABLE_RESERVED_MESSAGE,
+        TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void putItemWithInvalidTableAndInvalidKeyReportsBothErrorsInOrderWithoutCallingRoxDB()
+      throws InterruptedException {
+    // given: invalid table and a blank partition key, valid sort key
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("put")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("ab")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1"))))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then: table errors come first, then key errors
+    assertErrors(responses, "put", TABLE_PATTERN_MESSAGE, "Partition key cannot be blank");
+    verifyNoInteractions(roxDB);
+  }
+
+  private static Item validItem() {
+    return Item.newBuilder().setKey(validKey()).build();
+  }
+
+  private static Key validKey() {
+    return Key.newBuilder().setPartitionKey("pk1").setSortKey("sk1").build();
+  }
+
+  private static void assertSingleError(
+      List<ItemResponse> responses, String correlationId, String message) {
+    assertErrors(responses, correlationId, message);
+  }
+
+  // exactly one response for correlationId, carrying these messages in order, each with code 0
+  private static void assertErrors(
+      List<ItemResponse> responses, String correlationId, String... messages) {
+    assertEquals(1, responses.size());
+    ItemResponse response = responses.get(0);
+    assertEquals(correlationId, response.getCorrelationId());
+    assertTrue(response.hasErrors(), () -> "Expected Errors in " + response);
+    List<ItemResponse.Error> errors = response.getErrors().getErrorList();
+    assertEquals(List.of(messages), errors.stream().map(ItemResponse.Error::getMessage).toList());
+    errors.forEach(error -> assertEquals(0, error.getCode()));
+  }
 }

@@ -9,6 +9,8 @@ import org.rocksdb.Statistics;
 public interface RoxDB extends AutoCloseable {
   Statistics getStatistics();
 
+  Optional<ColumnFamilyHandle> getColumnFamily(String tableName);
+
   ColumnFamilyHandle getOrCreateColumnFamily(String tableName) throws RocksDBException;
 
   void putItem(String tableName, Item item) throws RocksDBException;

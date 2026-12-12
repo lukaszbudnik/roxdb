@@ -30,7 +30,7 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           ItemResponse.Builder responseBuilder =
               ItemResponse.newBuilder().setCorrelationId(itemRequest.getCorrelationId());
 
-          List<ValidationResult> validationResults = validateKeys(itemRequest);
+          List<ValidationResult> validationResults = validateRequest(itemRequest);
           Optional<ValidationResult> invalidResult =
               validationResults.stream().filter(r -> !r.valid()).findFirst();
           if (invalidResult.isPresent()) {
@@ -73,6 +73,40 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
         responseObserver.onCompleted();
       }
     };
+  }
+
+  private List<ValidationResult> validateRequest(ItemRequest itemRequest) {
+    List<ValidationResult> results = new ArrayList<>(validateTables(itemRequest));
+    results.addAll(validateKeys(itemRequest));
+    return results;
+  }
+
+  private List<ValidationResult> validateTables(ItemRequest itemRequest) {
+    return switch (itemRequest.getOperationCase()) {
+      case PUT_ITEM -> TableNameValidator.isValid(itemRequest.getPutItem().getTable());
+      case UPDATE_ITEM -> TableNameValidator.isValid(itemRequest.getUpdateItem().getTable());
+      case GET_ITEM -> TableNameValidator.isValid(itemRequest.getGetItem().getTable());
+      case DELETE_ITEM -> TableNameValidator.isValid(itemRequest.getDeleteItem().getTable());
+      case QUERY -> TableNameValidator.isValid(itemRequest.getQuery().getTable());
+      case TRANSACT_WRITE_ITEMS -> validateTransactionTables(itemRequest.getTransactWriteItems());
+      // unset operation is reported by validateKeys
+      default -> List.of();
+    };
+  }
+
+  private List<ValidationResult> validateTransactionTables(
+      ItemRequest.TransactWriteItems transactWriteItems) {
+    return transactWriteItems.getItemsList().stream()
+        .map(item ->
+            switch (item.getOperationCase()) {
+              case PUT -> item.getPut().getTable();
+              case UPDATE -> item.getUpdate().getTable();
+              case DELETE -> item.getDelete().getTable();
+              default -> throw new IllegalArgumentException("Invalid operation");
+            })
+        .map(TableNameValidator::isValid)
+        .flatMap(Collection::stream)
+        .toList();
   }
 
   private List<ValidationResult> validateKeys(ItemRequest itemRequest) {

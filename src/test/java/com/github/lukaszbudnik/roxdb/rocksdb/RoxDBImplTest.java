@@ -1,5 +1,6 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
+import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -8,14 +9,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.rocksdb.Options;
+import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 
 class RoxDBImplTest {
@@ -469,6 +474,402 @@ class RoxDBImplTest {
     Assertions.assertNull(retrievedItem);
     Item retrievedItem2 = roxdb.getItem("users", key2);
     Assertions.assertNull(retrievedItem2);
+  }
+
+  @Test
+  void concurrentCreateOneColumnFamily() throws Exception {
+    // given
+    int threads = 16;
+    String table = "orders";
+    // no create before the threads: the first writes to the brand-new table race
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> workers = new ArrayList<>();
+
+    // when
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      for (int t = 0; t < threads; t++) {
+        Item item = new Item(new Key("pk" + t, "item"), nestedAttributes("pk" + t));
+        workers.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.putItem(table, item);
+              return null;
+            }));
+      }
+      start.countDown();
+    }
+    // get() rethrows any failure of a worker
+    for (Future<?> worker : workers) {
+      worker.get();
+    }
+
+    // then
+    Assertions.assertEquals(List.of("default", table), columnFamilyNames());
+    for (int t = 0; t < threads; t++) {
+      Key key = new Key("pk" + t, "item");
+      Item read = roxdb.getItem(table, key);
+      Assertions.assertNotNull(read, () -> key + " not found");
+      Assertions.assertEquals(nestedAttributes("pk" + t), read.attributes());
+    }
+  }
+
+  @Test
+  void nonConformingNamesRemainAfterReopen() throws RocksDBException {
+    // given: names the gRPC boundary rejects, stored through the engine
+    String shortName = "ab";
+    String accented = "caf\u00e9";
+    Key key = new Key("user123", "profile");
+    Map<String, Object> attributes = new HashMap<>();
+    attributes.put("message", "Hello World");
+    roxdb.putItem(shortName, new Item(key, attributes));
+    roxdb.putItem(accented, new Item(key, attributes));
+
+    // when
+    roxdb.close();
+    roxdb = new RoxDBImpl(dbPath.toString());
+
+    // then the families are still listed and their items are still readable
+    Assertions.assertTrue(columnFamilyNames().containsAll(List.of(shortName, accented)));
+    Assertions.assertEquals(attributes, roxdb.getItem(shortName, key).attributes());
+    Assertions.assertEquals(attributes, roxdb.getItem(accented, key).attributes());
+  }
+
+  @Test
+  void concurrentTransactionalUpdatesOnNewTableKeepBothAttributes() throws Exception {
+    int rounds = 50;
+    for (int round = 0; round < rounds; round++) {
+      // a brand-new table per round, so both transactions meet a missing table
+      String table = "race" + round;
+      Key key = new Key("pk", "item");
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<?>> transactions = new ArrayList<>();
+
+      try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              updateInTransaction(table, key, "left", "L");
+              return null;
+            }));
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              updateInTransaction(table, key, "right", "R");
+              return null;
+            }));
+        start.countDown();
+      }
+      for (Future<?> transaction : transactions) {
+        transaction.get();
+      }
+
+      Map<String, Object> read = roxdb.getItem(table, key).attributes();
+      Assertions.assertEquals(Map.of("left", "L", "right", "R"), read, () -> "table " + table);
+    }
+  }
+
+  @Test
+  void readsAndDeletesDoNotCreateColumnFamily() throws RocksDBException {
+    // given
+    Key key = new Key("user123", "profile");
+    Map<String, Object> attributes = singleAttribute("message", "Hello World");
+
+    // when
+    Item item = roxdb.getItem("missing", key);
+    List<Item> items = roxdb.query("missing", "user123", 10, Optional.empty());
+    roxdb.deleteItem("missing", key);
+
+    // then
+    Assertions.assertNull(item);
+    Assertions.assertTrue(items.isEmpty());
+    Assertions.assertEquals(List.of("default"), columnFamilyNames());
+
+    // when a write creates the table
+    roxdb.updateItem("orders", new Item(key, attributes));
+
+    // then exactly one family is added and the item reads back
+    Assertions.assertEquals(List.of("default", "orders"), columnFamilyNames());
+    Assertions.assertEquals(attributes, roxdb.getItem("orders", key).attributes());
+  }
+
+  @Test
+  void transactionalDeleteThenPutOnNewTableKeepsPut() throws RocksDBException {
+    Key key = new Key("user123", "profile");
+
+    roxdb.executeTransaction(txCtx -> {
+      txCtx.delete("orders", key);
+      txCtx.put("orders", new Item(key, singleAttribute("from", "T1")));
+    });
+
+    Assertions.assertEquals(
+        singleAttribute("from", "T1"), roxdb.getItem("orders", key).attributes());
+  }
+
+  @Test
+  void concurrentTransactionalWritesCreateOneColumnFamily() throws Exception {
+    // given
+    int threads = 16;
+    String table = "ledger";
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<?>> transactions = new ArrayList<>();
+
+    // when
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      for (int t = 0; t < threads; t++) {
+        Item item = new Item(new Key("pk" + t, "item"), singleAttribute("from", "T" + t));
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.executeTransaction(txCtx -> txCtx.put(table, item));
+              return null;
+            }));
+      }
+      start.countDown();
+    }
+    for (Future<?> transaction : transactions) {
+      transaction.get();
+    }
+
+    // then
+    Assertions.assertEquals(List.of("default", table), columnFamilyNames());
+    for (int t = 0; t < threads; t++) {
+      Key key = new Key("pk" + t, "item");
+      Assertions.assertEquals(
+          singleAttribute("from", "T" + t), roxdb.getItem(table, key).attributes());
+    }
+  }
+
+  @Test
+  void concurrentTransactionalDeleteAndPutOnNewTableStaySerializable() throws Exception {
+    Key a = new Key("pk", "a");
+    Key b = new Key("pk", "b");
+    int rounds = 50;
+    for (int round = 0; round < rounds; round++) {
+      // a brand-new table per round, so both transactions race on the table's creation
+      String table = "delete" + round;
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<?>> transactions = new ArrayList<>();
+
+      try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.executeTransaction(txCtx -> {
+                txCtx.delete(table, a);
+                txCtx.put(table, new Item(b, singleAttribute("from", "T1")));
+              });
+              return null;
+            }));
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.executeTransaction(txCtx -> {
+                txCtx.put(table, new Item(a, singleAttribute("from", "T2")));
+                txCtx.put(table, new Item(b, singleAttribute("from", "T2")));
+              });
+              return null;
+            }));
+        start.countDown();
+      }
+      for (Future<?> transaction : transactions) {
+        transaction.get();
+      }
+
+      // serial order T1, T2 leaves a=T2 and b=T2; serial order T2, T1 leaves a absent and b=T1
+      Item readA = roxdb.getItem(table, a);
+      Map<String, Object> readB = roxdb.getItem(table, b).attributes();
+      boolean t1ThenT2 = readA != null && readA.attributes().equals(singleAttribute("from", "T2"));
+      boolean t2ThenT1 = readA == null && readB.equals(singleAttribute("from", "T1"));
+      Assertions.assertTrue(
+          (t1ThenT2 && readB.equals(singleAttribute("from", "T2"))) || t2ThenT1,
+          () -> "table " + table + " a=" + readA + " b=" + readB);
+    }
+  }
+
+  @Test
+  void concurrentReadOnlyTransactionsOnOneKeyDoNotBlock() throws Exception {
+    // given
+    Key key = new Key("user123", "profile");
+    Map<String, Object> attributes = singleAttribute("message", "Hello World");
+    roxdb.putItem("orders", new Item(key, attributes));
+    int rounds = 50;
+
+    for (int round = 0; round < rounds; round++) {
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<Item>> reads = new ArrayList<>();
+
+      // when
+      try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        for (int t = 0; t < 2; t++) {
+          reads.add(
+              executor.submit(() -> {
+                start.await();
+                return getInTransaction("orders", key);
+              }));
+        }
+        start.countDown();
+      }
+
+      // then both transactions read the item without a lock timeout
+      for (Future<Item> read : reads) {
+        Assertions.assertEquals(attributes, read.get().attributes());
+      }
+    }
+  }
+
+  @Test
+  void transactionalGetOnMissingTableCreatesOnlyThatTable() throws RocksDBException {
+    Key key = new Key("user123", "profile");
+
+    Item read = getInTransaction("reads", key);
+
+    Assertions.assertNull(read);
+    Assertions.assertEquals(List.of("default", "reads"), columnFamilyNames());
+  }
+
+  @Test
+  void transactionalDeleteOnMissingTableCreatesOnlyThatTable() throws RocksDBException {
+    Key key = new Key("user123", "profile");
+
+    roxdb.executeTransaction(txCtx -> txCtx.delete("deletes", key));
+
+    Assertions.assertEquals(List.of("default", "deletes"), columnFamilyNames());
+  }
+
+  @Test
+  void concurrentDeleteAndUpdateOfOneKeyDoNotResurrectDeletedAttributes() throws Exception {
+    Key key = new Key("pk", "item");
+    int rounds = 50;
+    for (int round = 0; round < rounds; round++) {
+      // an existing item per round; the delete and the merging update race on it
+      String table = "merge" + round;
+      roxdb.putItem(table, new Item(key, singleAttribute("old", "1")));
+      CountDownLatch start = new CountDownLatch(1);
+      List<Future<?>> transactions = new ArrayList<>();
+
+      try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.executeTransaction(txCtx -> txCtx.delete(table, key));
+              return null;
+            }));
+        transactions.add(
+            executor.submit(() -> {
+              start.await();
+              roxdb.executeTransaction(
+                  txCtx -> txCtx.update(table, new Item(key, singleAttribute("extra", "U"))));
+              return null;
+            }));
+        start.countDown();
+      }
+      for (Future<?> transaction : transactions) {
+        transaction.get();
+      }
+
+      // serial order delete, update leaves only extra; serial order update, delete leaves nothing
+      Item read = roxdb.getItem(table, key);
+      Assertions.assertTrue(
+          read == null || read.attributes().equals(singleAttribute("extra", "U")),
+          () -> "table " + table + " read " + read);
+    }
+  }
+
+  @Test
+  void readTransactionDoesNotBlockAnotherReadWhileOpen() throws Exception {
+    Key key = new Key("user123", "profile");
+    Map<String, Object> attributes = singleAttribute("message", "Hello World");
+    roxdb.putItem("orders", new Item(key, attributes));
+    CountDownLatch firstRead = new CountDownLatch(1);
+    CountDownLatch secondRead = new CountDownLatch(1);
+
+    try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      Future<?> first =
+          executor.submit(() -> {
+            roxdb.executeTransaction(txCtx -> {
+              txCtx.get("orders", key);
+              firstRead.countDown();
+              // keep the first transaction open until the second read has finished
+              awaitLatch(secondRead);
+            });
+            return null;
+          });
+      awaitLatch(firstRead);
+
+      Item read;
+      try {
+        read = executor.submit(() -> getInTransaction("orders", key)).get(10, TimeUnit.SECONDS);
+      } finally {
+        secondRead.countDown();
+      }
+      first.get(10, TimeUnit.SECONDS);
+
+      Assertions.assertEquals(attributes, read.attributes());
+    }
+  }
+
+  @Test
+  void competingPutOfKeyDeletedOnMissingTableTimesOut() throws Exception {
+    Key key = new Key("user123", "profile");
+    Map<String, Object> competing = singleAttribute("from", "T2");
+
+    roxdb.executeTransaction(t1 -> {
+      // "orders" is missing: the delete creates it and locks the key until t1 finishes
+      t1.delete("orders", key);
+      try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+        Future<?> put =
+            executor.submit(() -> {
+              roxdb.executeTransaction(t2 -> t2.put("orders", new Item(key, competing)));
+              return null;
+            });
+        ExecutionException failure =
+            Assertions.assertThrows(ExecutionException.class, () -> put.get(10, TimeUnit.SECONDS));
+        Assertions.assertInstanceOf(RocksDBException.class, failure.getCause());
+      }
+      // the deleting transaction still owns the key, so its update sees no old attributes
+      t1.update("orders", new Item(key, singleAttribute("new", "N")));
+    });
+
+    Assertions.assertEquals(singleAttribute("new", "N"), roxdb.getItem("orders", key).attributes());
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      if (!latch.await(10, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("latch not released in time");
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private Item getInTransaction(String table, Key key) throws RocksDBException {
+    Item[] read = new Item[1];
+    roxdb.executeTransaction(txCtx -> read[0] = txCtx.get(table, key));
+    return read[0];
+  }
+
+  private void updateInTransaction(String table, Key key, String name, String value)
+      throws RocksDBException {
+    roxdb.executeTransaction(
+        txCtx -> txCtx.update(table, new Item(key, singleAttribute(name, value))));
+  }
+
+  private static Map<String, Object> singleAttribute(String name, Object value) {
+    Map<String, Object> attributes = new HashMap<>();
+    attributes.put(name, value);
+    return attributes;
+  }
+
+  // Lists the column families on disk, sorted; names are decoded the way they were encoded.
+  private List<String> columnFamilyNames() throws RocksDBException {
+    try (Options options = new Options()) {
+      return RocksDB.listColumnFamilies(options, dbPath.toString()).stream()
+          .map(name -> new String(name, Charset.defaultCharset()))
+          .sorted()
+          .toList();
+    }
   }
 
   // Builds attributes the way ProtoUtils.structToMap does: HashMap for objects, ArrayList for

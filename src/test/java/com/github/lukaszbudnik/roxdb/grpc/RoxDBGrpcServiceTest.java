@@ -20,11 +20,16 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
 import org.mockito.Mock;
@@ -39,6 +44,10 @@ class RoxDBGrpcServiceTest {
   @Mock private RoxDB roxDB;
   @Captor private ArgumentCaptor<com.github.lukaszbudnik.roxdb.rocksdb.Item> itemCaptor;
   @Captor private ArgumentCaptor<com.github.lukaszbudnik.roxdb.rocksdb.Key> keyCaptor;
+
+  private static final String TABLE_PATTERN_MESSAGE =
+      "Table name must be 3-255 characters and contain only letters, digits, '_', '.', and '-'";
+  private static final String TABLE_RESERVED_MESSAGE = "Table name \"default\" is reserved";
 
   @BeforeEach
   void setUp() throws IOException, RocksDBException {
@@ -1113,5 +1122,325 @@ class RoxDBGrpcServiceTest {
     assertEquals(
         "When set SortKeyRange must have at least one boundary",
         queryResponse.getErrors().getError(0).getMessage());
+  }
+
+  @ParameterizedTest
+  @MethodSource("invalidTableRequests")
+  void invalidTableRejectsSingleOperation(ItemRequest request, String message)
+      throws InterruptedException {
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertErrors(responses, request.getCorrelationId(), message);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void transactWriteItemsReportsEveryInvalidTableInOrderWithoutCallingRoxDB()
+      throws InterruptedException {
+    // given: a valid prefix, then invalid tables around a valid one, every operation kind
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("transact")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("users")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("ab")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("users")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setUpdate(
+                                ItemRequest.UpdateItem.newBuilder()
+                                    .setTable("Default")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("x y")
+                                    .setKey(validKey()))))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then
+    assertErrors(
+        responses,
+        "transact",
+        TABLE_PATTERN_MESSAGE,
+        TABLE_RESERVED_MESSAGE,
+        TABLE_PATTERN_MESSAGE);
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void putItemWithInvalidTableAndInvalidKeyReportsBothErrorsInOrderWithoutCallingRoxDB()
+      throws InterruptedException {
+    // given: invalid table and a blank partition key, valid sort key
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("put")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("ab")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1"))))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then: table errors come first, then key errors
+    assertErrors(responses, "put", TABLE_PATTERN_MESSAGE, "Partition key cannot be blank");
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void transactionReportsTablesBeforeKeys() throws InterruptedException {
+    // given: a blank partition key on a valid table, an invalid table with a blank sort key,
+    // and a reserved table with a valid key
+    ItemRequest request =
+        ItemRequest.newBuilder()
+            .setCorrelationId("transact")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setUpdate(
+                                ItemRequest.UpdateItem.newBuilder()
+                                    .setTable("users")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(
+                                                Key.newBuilder()
+                                                    .setPartitionKey("")
+                                                    .setSortKey("sk1")))))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("ab")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(
+                                                Key.newBuilder()
+                                                    .setPartitionKey("pk1")
+                                                    .setSortKey("")))))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("Default")
+                                    .setKey(validKey()))))
+            .build();
+
+    // when
+    List<ItemResponse> responses = processItems(request);
+
+    // then: both table errors precede both key errors
+    assertErrors(
+        responses,
+        "transact",
+        TABLE_PATTERN_MESSAGE,
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Sort key cannot be blank");
+    verifyNoInteractions(roxDB);
+  }
+
+  @Test
+  void unsetOperationStillFailsStream() throws InterruptedException {
+    // given: a request with no operation set, on its own stream
+    ItemRequest unsetOperation = ItemRequest.newBuilder().setCorrelationId("unset").build();
+
+    // when
+    StatusRuntimeException error = processItemsExpectingError(unsetOperation);
+
+    // then
+    assertInternalError(error, "unset", IllegalArgumentException.class);
+    verifyNoInteractions(roxDB);
+
+    // given: a transaction whose item has no operation set, on a fresh stream
+    ItemRequest unsetTransactionItem =
+        ItemRequest.newBuilder()
+            .setCorrelationId("unset-item")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(ItemRequest.TransactWriteItem.newBuilder()))
+            .build();
+
+    // when
+    StatusRuntimeException itemError = processItemsExpectingError(unsetTransactionItem);
+
+    // then
+    assertInternalError(itemError, "unset-item", IllegalArgumentException.class);
+    verifyNoInteractions(roxDB);
+  }
+
+  // table names rejected by a single operation, each with a valid key and a positive limit
+  static Stream<Arguments> invalidTableRequests() {
+    return Stream.of(
+        Arguments.of(putRequest("put-blank", ""), TABLE_PATTERN_MESSAGE),
+        Arguments.of(putRequest("put-reserved", "Default"), TABLE_RESERVED_MESSAGE),
+        Arguments.of(updateRequest("update", "ab"), TABLE_PATTERN_MESSAGE),
+        Arguments.of(getRequest("get-accented", "café"), TABLE_PATTERN_MESSAGE),
+        Arguments.of(getRequest("get-long", "a".repeat(256)), TABLE_PATTERN_MESSAGE),
+        Arguments.of(deleteRequest("delete", "x y"), TABLE_PATTERN_MESSAGE),
+        Arguments.of(queryRequest("query", "Default"), TABLE_RESERVED_MESSAGE));
+  }
+
+  private static ItemRequest putRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setPutItem(
+            ItemRequest.PutItem.newBuilder()
+                .setTable(table)
+                .setItem(
+                    Item.newBuilder()
+                        .setKey(Key.newBuilder().setPartitionKey("pk1").setSortKey("sk1"))))
+        .build();
+  }
+
+  private static ItemRequest updateRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setUpdateItem(ItemRequest.UpdateItem.newBuilder().setTable(table).setItem(validItem()))
+        .build();
+  }
+
+  private static ItemRequest getRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setGetItem(ItemRequest.GetItem.newBuilder().setTable(table).setKey(validKey()))
+        .build();
+  }
+
+  private static ItemRequest deleteRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setDeleteItem(ItemRequest.DeleteItem.newBuilder().setTable(table).setKey(validKey()))
+        .build();
+  }
+
+  private static ItemRequest queryRequest(String correlationId, String table) {
+    return ItemRequest.newBuilder()
+        .setCorrelationId(correlationId)
+        .setQuery(
+            ItemRequest.Query.newBuilder().setTable(table).setPartitionKey("pk1").setLimit(10))
+        .build();
+  }
+
+  // sends the requests on one stream, completes it and returns the responses in arrival order
+  private List<ItemResponse> processItems(ItemRequest... requests) throws InterruptedException {
+    List<ItemResponse> responses = new ArrayList<>();
+    CountDownLatch completed = new CountDownLatch(1);
+    StreamObserver<ItemRequest> requestObserver =
+        asyncStub.processItems(
+            new StreamObserver<ItemResponse>() {
+              @Override
+              public void onNext(ItemResponse itemResponse) {
+                responses.add(itemResponse);
+              }
+
+              @Override
+              public void onError(Throwable throwable) {
+                fail("onError should not be called", throwable);
+              }
+
+              @Override
+              public void onCompleted() {
+                completed.countDown();
+              }
+            });
+    for (ItemRequest request : requests) {
+      requestObserver.onNext(request);
+    }
+    requestObserver.onCompleted();
+    assertTrue(completed.await(5, TimeUnit.SECONDS));
+    return responses;
+  }
+
+  // sends the request on its own stream and returns the error that closes it
+  private StatusRuntimeException processItemsExpectingError(ItemRequest request)
+      throws InterruptedException {
+    AtomicReference<Throwable> error = new AtomicReference<>();
+    CountDownLatch failed = new CountDownLatch(1);
+    StreamObserver<ItemRequest> requestObserver =
+        asyncStub.processItems(
+            new StreamObserver<ItemResponse>() {
+              @Override
+              public void onNext(ItemResponse itemResponse) {
+                fail("onNext should not be called");
+              }
+
+              @Override
+              public void onError(Throwable throwable) {
+                error.set(throwable);
+                failed.countDown();
+              }
+
+              @Override
+              public void onCompleted() {
+                // no-op
+              }
+            });
+    requestObserver.onNext(request);
+    requestObserver.onCompleted();
+    assertTrue(failed.await(5, TimeUnit.SECONDS));
+    return (StatusRuntimeException) error.get();
+  }
+
+  // INTERNAL status with the correlation ID and exception class trailers, as in
+  // handleRockDBExceptions
+  private static void assertInternalError(
+      StatusRuntimeException error, String correlationId, Class<?> exceptionClass) {
+    assertEquals(Status.INTERNAL.getCode(), error.getStatus().getCode());
+    assertEquals("Internal server error", error.getStatus().getDescription());
+    assertEquals(
+        correlationId,
+        error
+            .getTrailers()
+            .get(Metadata.Key.of("correlationId", Metadata.ASCII_STRING_MARSHALLER)));
+    assertEquals(
+        exceptionClass.getCanonicalName(),
+        error.getTrailers().get(Metadata.Key.of("exception", Metadata.ASCII_STRING_MARSHALLER)));
+  }
+
+  private static Item validItem() {
+    return Item.newBuilder().setKey(validKey()).build();
+  }
+
+  private static Key validKey() {
+    return Key.newBuilder().setPartitionKey("pk1").setSortKey("sk1").build();
+  }
+
+  // exactly one response for correlationId, carrying these messages in order, each with code 0
+  private static void assertErrors(
+      List<ItemResponse> responses, String correlationId, String... messages) {
+    assertEquals(1, responses.size());
+    ItemResponse response = responses.get(0);
+    assertEquals(correlationId, response.getCorrelationId());
+    assertTrue(response.hasErrors(), () -> "Expected Errors in " + response);
+    List<ItemResponse.Error> errors = response.getErrors().getErrorList();
+    assertEquals(List.of(messages), errors.stream().map(ItemResponse.Error::getMessage).toList());
+    errors.forEach(error -> assertEquals(0, error.getCode()));
   }
 }

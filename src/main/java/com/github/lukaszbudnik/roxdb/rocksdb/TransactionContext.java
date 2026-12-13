@@ -26,7 +26,9 @@ public class TransactionContext {
   }
 
   public void update(String tableName, Item item) throws RocksDBException {
-    Item existingItem = get(tableName, item.key());
+    // exclusive read: concurrent updates of the same item wait for each other instead of
+    // upgrading shared locks, which can time out on the write
+    Item existingItem = read(tableName, item.key(), true);
 
     if (existingItem == null) {
       // If item doesn't exist, perform a put operation
@@ -53,11 +55,18 @@ public class TransactionContext {
 
   // get operation
   public Item get(String tableName, Key key) throws RocksDBException {
+    return read(tableName, key, false);
+  }
+
+  private Item read(String tableName, Key key, boolean exclusive) throws RocksDBException {
     byte[] keyBytes = SerDeUtils.serializeKey(key);
     String storageKey = new String(keyBytes, java.nio.charset.StandardCharsets.UTF_8);
-    byte[] value =
-        transaction.getForUpdate(
-            new ReadOptions(), roxDB.getOrCreateColumnFamily(tableName), keyBytes, false);
+    byte[] value;
+    try (ReadOptions readOptions = new ReadOptions()) {
+      value =
+          transaction.getForUpdate(
+              readOptions, roxDB.getOrCreateColumnFamily(tableName), keyBytes, exclusive);
+    }
 
     if (value == null) {
       logger.debug("Transaction {} item not found: {}", transaction.getID(), storageKey);

@@ -30,7 +30,7 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           ItemResponse.Builder responseBuilder =
               ItemResponse.newBuilder().setCorrelationId(itemRequest.getCorrelationId());
 
-          List<ValidationResult> validationResults = validateKeys(itemRequest);
+          List<ValidationResult> validationResults = validateRequest(itemRequest);
           Optional<ValidationResult> invalidResult =
               validationResults.stream().filter(r -> !r.valid()).findFirst();
           if (invalidResult.isPresent()) {
@@ -75,16 +75,45 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     };
   }
 
-  private List<ValidationResult> validateKeys(ItemRequest itemRequest) {
+  private List<ValidationResult> validateRequest(ItemRequest itemRequest) {
     return switch (itemRequest.getOperationCase()) {
-      case PUT_ITEM -> validateSingleKey(itemRequest.getPutItem().getItem().getKey());
-      case UPDATE_ITEM -> validateSingleKey(itemRequest.getUpdateItem().getItem().getKey());
-      case GET_ITEM -> validateSingleKey(itemRequest.getGetItem().getKey());
-      case DELETE_ITEM -> validateSingleKey(itemRequest.getDeleteItem().getKey());
-      case QUERY -> validateQueryKeys(itemRequest.getQuery());
-      case TRANSACT_WRITE_ITEMS -> validateTransactionKeys(itemRequest.getTransactWriteItems());
+      case PUT_ITEM ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
+              validateSingleKey(itemRequest.getPutItem().getItem().getKey()));
+      case UPDATE_ITEM ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
+              validateSingleKey(itemRequest.getUpdateItem().getItem().getKey()));
+      case GET_ITEM ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getGetItem().getTable()),
+              validateSingleKey(itemRequest.getGetItem().getKey()));
+      case DELETE_ITEM ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
+              validateSingleKey(itemRequest.getDeleteItem().getKey()));
+      case QUERY ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getQuery().getTable()),
+              validateQueryKeys(itemRequest.getQuery()));
+      case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
       default -> throw new IllegalArgumentException("Operation not set");
     };
+  }
+
+  // table errors first, then key errors; neither input is modified
+  private static List<ValidationResult> combine(
+      List<ValidationResult> first, List<ValidationResult> second) {
+    if (first.isEmpty()) {
+      return second;
+    }
+    if (second.isEmpty()) {
+      return first;
+    }
+    List<ValidationResult> combined = new ArrayList<>(first);
+    combined.addAll(second);
+    return combined;
   }
 
   private List<ValidationResult> validateSingleKey(com.github.lukaszbudnik.roxdb.v1.Key key) {
@@ -136,20 +165,44 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return validationResults;
   }
 
-  private List<ValidationResult> validateTransactionKeys(
+  // one pass over the items: table errors come before key errors, each in item order
+  private List<ValidationResult> validateTransaction(
       ItemRequest.TransactWriteItems transactWriteItems) {
-    return transactWriteItems.getItemsList().stream()
-        .map(item ->
-            switch (item.getOperationCase()) {
-              case PUT -> item.getPut().getItem().getKey();
-              case UPDATE -> item.getUpdate().getItem().getKey();
-              case DELETE -> item.getDelete().getKey();
-              default -> throw new IllegalArgumentException("Invalid operation");
-            })
-        .map(ProtoUtils::protoToModel)
-        .map(KeyValidator::isValid)
-        .flatMap(Collection::stream)
-        .toList();
+    List<ValidationResult> tableErrors = List.of();
+    List<ValidationResult> keyErrors = List.of();
+    for (ItemRequest.TransactWriteItem item : transactWriteItems.getItemsList()) {
+      String table;
+      com.github.lukaszbudnik.roxdb.v1.Key key;
+      switch (item.getOperationCase()) {
+        case PUT -> {
+          table = item.getPut().getTable();
+          key = item.getPut().getItem().getKey();
+        }
+        case UPDATE -> {
+          table = item.getUpdate().getTable();
+          key = item.getUpdate().getItem().getKey();
+        }
+        case DELETE -> {
+          table = item.getDelete().getTable();
+          key = item.getDelete().getKey();
+        }
+        default -> throw new IllegalArgumentException("Invalid operation");
+      }
+      tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(table));
+      keyErrors = appendErrors(keyErrors, KeyValidator.isValid(ProtoUtils.protoToModel(key)));
+    }
+    return combine(tableErrors, keyErrors);
+  }
+
+  // groups are immutable until their first error; then one buffer per group collects them in order
+  private static List<ValidationResult> appendErrors(
+      List<ValidationResult> errors, List<ValidationResult> newErrors) {
+    if (newErrors.isEmpty()) {
+      return errors;
+    }
+    List<ValidationResult> buffer = errors.isEmpty() ? new ArrayList<>() : errors;
+    buffer.addAll(newErrors);
+    return buffer;
   }
 
   private void executeOperation(ItemRequest itemRequest, ItemResponse.Builder responseBuilder)

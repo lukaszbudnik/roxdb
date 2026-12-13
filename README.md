@@ -47,7 +47,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, conditional writes, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (unsynchronized Column Family creation, `Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
+- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (`Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -246,7 +246,7 @@ EOM
 
 ## 🧩 Core Concepts
 
-- **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. Currently, column families are auto-created on first access (including reads — see [ROADMAP.md](ROADMAP.md), item 1.2).
+- **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. `PutItem`, `UpdateItem`, and `TransactWriteItems` create the column family of a table that does not exist yet. A `put`, `update`, or `delete` item of `TransactWriteItems` does so too. The Java engine's transactional `get` can also create a missing table, but gRPC clients cannot send a `get` item. Non-transactional `GetItem` and `Query` on a table that does not exist return not-found or an empty list. Non-transactional `DeleteItem` on such a table returns the requested key as usual, removes nothing, and creates no column family. A table name must be 3-255 characters from letters, digits, `_`, `.`, and `-`, and must not be `default` in any letter case (`Default` and `DEFAULT` are rejected too). Any other name makes the request return `ItemResponse.Errors`, and nothing is written. A column family already on disk with a name that breaks this rule is kept as is: it is never deleted or renamed, but requests for it return `ItemResponse.Errors`, so its items are not reachable over gRPC. Rolling back to the previous release makes them reachable again. See [ROADMAP.md](ROADMAP.md), item 1.2.
 - **Composite Keys & Ordering:** Every item is addressed by `(partition_key, sort_key)` — both must be non-empty strings and must not contain the internal separator character `U+001F`. Keys are stored in RocksDB as `partition_key + "\u001F" + sort_key` (UTF-8), so `Query` returns items sorted lexicographically by `sort_key` (zero-pad numeric suffixes such as `order#0001` if you want numeric order).
 - **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects, lists). *(Downgrade note: releases before the fix for [ROADMAP.md](ROADMAP.md) item 1.1 cannot read items that contain lists. On such a release, every operation that reads a list item fails with `Status.INTERNAL`: `GetItem` and `UpdateItem` of that item, `update` of it in `TransactWriteItems`, and any `Query` that reaches it. Items without lists keep the same stored bytes, so older releases still read them. Downgrade is safe only if no list item was written. Otherwise, first delete those items with `DeleteItem`, which never reads the stored value, or rewrite them without lists. To recover from a downgrade that already fails, redeploy a release with the fix: it reads both old and new items.)*
 - **Operations ([roxdb.proto](src/main/proto/roxdb.proto)):**
@@ -255,7 +255,7 @@ EOM
   - `GetItem`: returns the `Item` or `ItemNotFound`.
   - `DeleteItem`: deletes a single item by exact key.
   - `Query`: scans a `partition_key` in ascending `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Pass a positive `limit` (`limit: 0`, the proto3 default, currently returns 0 items — see [ROADMAP.md](ROADMAP.md), item 1.3).
-  - `TransactWriteItems`: applies a list of `put`, `update`, and `delete` writes atomically across one or more tables via RocksDB `TransactionDB`, rolling back all writes on failure.
+  - `TransactWriteItems`: applies a list of `put`, `update`, and `delete` writes atomically across one or more tables via RocksDB `TransactionDB`, rolling back all writes on failure. A successful response lists the key of every `put`, `update`, and `delete` item in `modifiedKeys`, including deletes of items that did not exist.
 - **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key validation failures return `ItemResponse.Errors` on the stream; unexpected/storage errors currently close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata.
 
 ## ⚙️ Configuration

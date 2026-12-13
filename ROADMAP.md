@@ -60,7 +60,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] Round-trip `PutItem` → `GetItem` with nested maps, lists, strings, numbers, booleans, and `null` passes in both unit and gRPC tests.
 - [x] Concurrency test: N threads executing parallel `PutItem` / `GetItem` / `UpdateItem` with nested attributes completes with zero exceptions or data corruption.
 
-### 1.2 Thread-safe column family management & no table creation on reads ⬜
+### 1.2 Thread-safe column family management & no table creation on reads ✅ (2026-12-12)
 
 **Problem:** In [RoxDBImpl.java](src/main/java/com/github/lukaszbudnik/roxdb/rocksdb/RoxDBImpl.java), `columnFamilies` (`HashMap`) and `columnFamilyHandles` (`ArrayList`) are read and mutated without synchronization in `getOrCreateColumnFamily()`. Two concurrent requests to a new table race on `db.createColumnFamily()` (throwing `RocksDBException: Column family already exists`) and risk corrupting the `HashMap`. Furthermore, `getItem()`, `query()`, and `deleteItem()` all call `getOrCreateColumnFamily()`, creating persistent RocksDB column families on disk for reads against non-existent or misspelled tables. Table names are also never validated (blank names or `"default"` collisions are accepted).
 
@@ -70,9 +70,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Validate `table` names at the gRPC boundary (non-blank, sensible character/length constraints, disallow reserved `"default"` collision).
 
 **Acceptance criteria:**
-- [ ] Concurrency test: N threads writing to the same brand-new table simultaneously all succeed and create exactly one column family.
-- [ ] Calling `GetItem`, `Query`, or `DeleteItem` on an unknown table returns empty/not-found without creating a column family on disk.
-- [ ] Blank or invalid table names return an item-level validation error.
+- [x] Concurrency test: N threads writing to the same brand-new table simultaneously all succeed and create exactly one column family.
+- [x] Calling `GetItem`, `Query`, or `DeleteItem` on an unknown table returns empty/not-found without creating a column family on disk.
+- [x] Blank or invalid table names return an item-level validation error.
 
 ### 1.3 Fix `Query` exclusive start boundary bug & `limit` edge cases ⬜
 

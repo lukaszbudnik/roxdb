@@ -2,6 +2,7 @@ package com.github.lukaszbudnik.roxdb.rocksdb;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import org.rocksdb.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,8 +20,10 @@ public class RoxDBImpl implements RoxDB {
   private final Map<String, ColumnFamilyHandle> columnFamilies;
   private final DBOptions dbOptions;
   private final TransactionDBOptions transactionDbOptions;
-  private final List<ColumnFamilyHandle> columnFamilyHandles;
+  // guards column family creation and close(); the database owns and closes its handles
+  private final Object columnFamilyLock = new Object();
   private final Statistics statistics;
+  private volatile boolean closed;
 
   public RoxDBImpl(String dbPath) throws RocksDBException {
     logger.info("Initializing RocksDB instance at {}", dbPath);
@@ -28,8 +31,7 @@ public class RoxDBImpl implements RoxDB {
     this.dbPath = dbPath;
 
     // Initialize column families
-    this.columnFamilies = new HashMap<>();
-    this.columnFamilyHandles = new ArrayList<>();
+    this.columnFamilies = new ConcurrentHashMap<>();
 
     this.statistics = new Statistics();
     // Create DB options
@@ -41,31 +43,50 @@ public class RoxDBImpl implements RoxDB {
 
     this.transactionDbOptions = new TransactionDBOptions();
 
-    // Get list of existing column families
-    List<byte[]> existingCFs = RocksDB.listColumnFamilies(new Options(), dbPath);
-
-    // Prepare column family descriptors
-    List<ColumnFamilyDescriptor> columnFamilyDescriptors = new ArrayList<>();
-    // Always add default column family
-    columnFamilyDescriptors.add(new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY));
-
-    // Add existing column families
-    for (byte[] cf : existingCFs) {
-      if (!Arrays.equals(cf, RocksDB.DEFAULT_COLUMN_FAMILY)) {
-        columnFamilyDescriptors.add(new ColumnFamilyDescriptor(cf));
+    TransactionDB openedDb = null;
+    try {
+      // Get list of existing column families
+      List<byte[]> existingCFs;
+      try (Options listOptions = new Options()) {
+        existingCFs = RocksDB.listColumnFamilies(listOptions, dbPath);
       }
-    }
 
-    // Open DB with column families
-    this.db =
-        TransactionDB.open(
-            dbOptions, transactionDbOptions, dbPath, columnFamilyDescriptors, columnFamilyHandles);
+      try (ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+        // Prepare column family descriptors
+        List<ColumnFamilyDescriptor> columnFamilyDescriptors = new ArrayList<>();
+        // Always add default column family
+        columnFamilyDescriptors.add(
+            new ColumnFamilyDescriptor(RocksDB.DEFAULT_COLUMN_FAMILY, cfOptions));
 
-    // Map column family handles
-    for (int i = 0; i < columnFamilyHandles.size(); i++) {
-      String cfName = new String(columnFamilyDescriptors.get(i).getName());
-      columnFamilies.put(cfName, columnFamilyHandles.get(i));
+        // Add existing column families
+        for (byte[] cf : existingCFs) {
+          if (!Arrays.equals(cf, RocksDB.DEFAULT_COLUMN_FAMILY)) {
+            columnFamilyDescriptors.add(new ColumnFamilyDescriptor(cf, cfOptions));
+          }
+        }
+
+        // Open DB with column families; the database owns the returned handles
+        List<ColumnFamilyHandle> openedHandles = new ArrayList<>();
+        openedDb =
+            TransactionDB.open(
+                dbOptions, transactionDbOptions, dbPath, columnFamilyDescriptors, openedHandles);
+
+        // Map column family handles
+        for (int i = 0; i < openedHandles.size(); i++) {
+          String cfName = new String(columnFamilyDescriptors.get(i).getName());
+          columnFamilies.put(cfName, openedHandles.get(i));
+        }
+      }
+    } catch (RocksDBException | RuntimeException e) {
+      if (openedDb != null) {
+        openedDb.close();
+      }
+      transactionDbOptions.close();
+      dbOptions.close();
+      statistics.close();
+      throw e;
     }
+    this.db = openedDb;
 
     logger.info("RocksDB instance initialized");
   }
@@ -76,15 +97,39 @@ public class RoxDBImpl implements RoxDB {
   }
 
   @Override
+  public Optional<ColumnFamilyHandle> getColumnFamily(String tableName) {
+    ColumnFamilyHandle cfHandle = columnFamilies.get(tableName);
+    ensureOpen();
+    return Optional.ofNullable(cfHandle);
+  }
+
+  @Override
   public ColumnFamilyHandle getOrCreateColumnFamily(String tableName) throws RocksDBException {
-    if (!columnFamilies.containsKey(tableName)) {
-      ColumnFamilyDescriptor cfDescriptor = new ColumnFamilyDescriptor(tableName.getBytes());
-      ColumnFamilyHandle cfHandle = db.createColumnFamily(cfDescriptor);
-      columnFamilies.put(tableName, cfHandle);
-      columnFamilyHandles.add(cfHandle);
+    ColumnFamilyHandle existing = columnFamilies.get(tableName);
+    if (existing != null) {
+      ensureOpen();
+      return existing;
+    }
+    synchronized (columnFamilyLock) {
+      ensureOpen();
+      // re-check: another thread may have created the column family while we waited for the lock
+      ColumnFamilyHandle cfHandle = columnFamilies.get(tableName);
+      if (cfHandle == null) {
+        try (ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+          ColumnFamilyDescriptor cfDescriptor =
+              new ColumnFamilyDescriptor(tableName.getBytes(), cfOptions);
+          cfHandle = db.createColumnFamily(cfDescriptor);
+        }
+        columnFamilies.put(tableName, cfHandle);
+      }
       return cfHandle;
     }
-    return columnFamilies.get(tableName);
+  }
+
+  private void ensureOpen() {
+    if (closed) {
+      throw new IllegalStateException("RocksDB instance is closed");
+    }
   }
 
   // PutItem operation
@@ -128,7 +173,12 @@ public class RoxDBImpl implements RoxDB {
   // GetItem operation
   @Override
   public Item getItem(String tableName, Key key) throws RocksDBException {
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found: {}", tableName);
+      return null;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
 
     // Convert key to bytes
     byte[] keyBytes = SerDeUtils.serializeKey(key);
@@ -155,7 +205,12 @@ public class RoxDBImpl implements RoxDB {
       String tableName, String partitionKey, int limit, Optional<SortKeyRange> sortKeyRange)
       throws RocksDBException {
     List<Item> results = new ArrayList<>();
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found: {}", tableName);
+      return results;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
 
     Optional<RangeBoundary> startSortKey = Optional.empty();
     if (sortKeyRange.isPresent()) {
@@ -232,7 +287,12 @@ public class RoxDBImpl implements RoxDB {
 
   @Override
   public void deleteItem(String tableName, Key key) throws RocksDBException {
-    ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(tableName);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found, nothing to delete: {}", tableName);
+      return;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
     byte[] keyBytes = SerDeUtils.serializeKey(key);
     db.delete(cfHandle, keyBytes);
     String storageKey = new String(keyBytes, StandardCharsets.UTF_8);
@@ -259,19 +319,22 @@ public class RoxDBImpl implements RoxDB {
 
   @Override
   public void close() {
-    logger.info("Closing RocksDB instance");
-    // Close all column family handles
-    for (ColumnFamilyHandle handle : columnFamilyHandles) {
-      handle.close();
+    synchronized (columnFamilyLock) {
+      if (closed) {
+        return;
+      }
+      logger.info("Closing RocksDB instance");
+      closed = true;
+      columnFamilies.clear();
+      try {
+        // Closing the database also closes every column family handle it owns
+        db.close();
+      } finally {
+        transactionDbOptions.close();
+        dbOptions.close();
+        statistics.close();
+      }
     }
-    // Close DB options
-    dbOptions.close();
-    // Close transaction DB options
-    transactionDbOptions.close();
-    // Close statistics
-    statistics.close();
-    // Close the database
-    db.close();
     logger.info("RocksDB instance closed successfully");
   }
 }

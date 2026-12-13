@@ -1,0 +1,171 @@
+package com.github.lukaszbudnik.roxdb.rocksdb;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.rocksdb.ColumnFamilyDescriptor;
+import org.rocksdb.ColumnFamilyHandle;
+import org.rocksdb.ColumnFamilyOptions;
+import org.rocksdb.Options;
+import org.rocksdb.ReadOptions;
+import org.rocksdb.RocksDB;
+import org.rocksdb.RocksDBException;
+import org.rocksdb.Status;
+import org.rocksdb.Transaction;
+import org.rocksdb.TransactionDB;
+import org.rocksdb.TransactionDBOptions;
+import org.rocksdb.WriteOptions;
+
+class TransactionContextTest {
+
+  private static final String TABLE = "orders";
+  private static final Key KEY = new Key("pk", "sk");
+
+  @TempDir Path tempDir;
+
+  private RoxDB roxDB;
+  private ColumnFamilyHandle columnFamily;
+  private Transaction transaction;
+  private TransactionContext context;
+
+  // options captured from the single getForUpdate call of each test
+  private ReadOptions capturedReadOptions;
+  private boolean readOptionsOwnedDuringCall;
+
+  @BeforeAll
+  static void loadRocksDb() {
+    RocksDB.loadLibrary();
+  }
+
+  @BeforeEach
+  void setUp() throws RocksDBException {
+    roxDB = mock(RoxDB.class);
+    columnFamily = mock(ColumnFamilyHandle.class);
+    transaction = mock(Transaction.class);
+    when(roxDB.getOrCreateColumnFamily(TABLE)).thenReturn(columnFamily);
+    context = new TransactionContext(roxDB, transaction);
+  }
+
+  @Test
+  void updateReadsExclusivelyAndClosesOptions() throws RocksDBException {
+    // Given: the item is absent, so update falls back to a put
+    stubGetForUpdate(true, null);
+    Map<String, Object> attributes = new HashMap<>();
+    attributes.put("status", "new");
+
+    // When
+    context.update(TABLE, new Item(KEY, attributes));
+
+    // Then
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction).put(eq(columnFamily), any(byte[].class), any(byte[].class));
+  }
+
+  @Test
+  void getReadsSharedAndClosesOptions() throws RocksDBException {
+    // Given
+    stubGetForUpdate(false, null);
+
+    // When
+    Item item = context.get(TABLE, KEY);
+
+    // Then
+    assertNull(item);
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+  }
+
+  @Test
+  void readFailureClosesOptions() throws RocksDBException {
+    // Given: the native read fails
+    when(transaction.getForUpdate(
+            any(ReadOptions.class), eq(columnFamily), any(byte[].class), eq(false)))
+        .thenAnswer(invocation -> {
+          recordReadOptions(invocation.getArgument(0));
+          throw new RocksDBException("read failed");
+        });
+
+    // When / Then
+    RocksDBException thrown = assertThrows(RocksDBException.class, () -> context.get(TABLE, KEY));
+    assertEquals("read failed", thrown.getMessage());
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+  }
+
+  private void stubGetForUpdate(boolean exclusive, byte[] value) throws RocksDBException {
+    when(transaction.getForUpdate(
+            any(ReadOptions.class), eq(columnFamily), any(byte[].class), eq(exclusive)))
+        .thenAnswer(invocation -> {
+          recordReadOptions(invocation.getArgument(0));
+          return value;
+        });
+  }
+
+  private void recordReadOptions(ReadOptions options) {
+    capturedReadOptions = options;
+    readOptionsOwnedDuringCall = options.isOwningHandle();
+  }
+
+  @Test
+  void deleteLocksAbsentKeyUntilCommit() throws RocksDBException {
+    // Given: a real database with the orders family; the delete of an absent key takes the lock
+    Key key = new Key("user123", "profile");
+    Map<String, Object> newAttributes = new HashMap<>();
+    newAttributes.put("new", "N");
+    Map<String, Object> competingAttributes = new HashMap<>();
+    competingAttributes.put("from", "T2");
+
+    try (Options options = new Options().setCreateIfMissing(true);
+        TransactionDBOptions dbOptions = new TransactionDBOptions();
+        TransactionDB db = TransactionDB.open(options, dbOptions, tempDir.toString());
+        ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
+      ColumnFamilyHandle orders =
+          db.createColumnFamily(
+              new ColumnFamilyDescriptor(TABLE.getBytes(StandardCharsets.UTF_8), cfOptions));
+      when(roxDB.getOrCreateColumnFamily(TABLE)).thenReturn(orders);
+
+      try (WriteOptions writeOptions = new WriteOptions();
+          Transaction firstTx = db.beginTransaction(writeOptions);
+          Transaction secondTx = db.beginTransaction(writeOptions)) {
+        TransactionContext first = new TransactionContext(roxDB, firstTx);
+        TransactionContext second = new TransactionContext(roxDB, secondTx);
+
+        // When: the first transaction deletes the absent key and the second tries to put it
+        first.delete(TABLE, key);
+        secondTx.setLockTimeout(0);
+        RocksDBException competing =
+            assertThrows(
+                RocksDBException.class,
+                () -> second.put(TABLE, new Item(key, competingAttributes)));
+
+        // Then: the competing put times out, and only the first update is stored
+        assertEquals(Status.Code.TimedOut, competing.getStatus().getCode());
+        secondTx.rollback();
+        first.update(TABLE, new Item(key, newAttributes));
+        firstTx.commit();
+
+        byte[] stored = db.get(orders, SerDeUtils.serializeKey(key));
+        assertEquals(newAttributes, SerDeUtils.deserializeAttributes(stored));
+      }
+    }
+  }
+
+  private void assertReadOptionsOwnedDuringCallAndClosedAfter() {
+    assertTrue(readOptionsOwnedDuringCall, "ReadOptions must be open during the native read");
+    assertFalse(capturedReadOptions.isOwningHandle(), "ReadOptions must be closed after the read");
+  }
+}

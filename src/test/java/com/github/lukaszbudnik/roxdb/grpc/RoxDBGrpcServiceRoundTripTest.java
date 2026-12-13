@@ -20,8 +20,11 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +32,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.rocksdb.Options;
+import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
 
 /** Round trips through {@link RoxDBGrpcService} backed by a real {@link RoxDBImpl}. */
@@ -113,6 +118,143 @@ class RoxDBGrpcServiceRoundTripTest {
     assertEquals("get", getResponse.getCorrelationId());
     assertTrue(getResponse.getGetItemResponse().hasItem(), () -> "no item in " + getResponse);
     assertEquals(attributes, getResponse.getGetItemResponse().getItem().getAttributes());
+  }
+
+  @Test
+  void invalidTableDoesNotStopStreamAndReadsDoNotCreateFamilies() throws Exception {
+    // given
+    Key key = Key.newBuilder().setPartitionKey("user123").setSortKey("profile").build();
+    List<ItemRequest> requests =
+        List.of(
+            ItemRequest.newBuilder()
+                .setCorrelationId("invalid-put")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("Default")
+                        .setItem(Item.newBuilder().setKey(key)))
+                .build(),
+            ItemRequest.newBuilder()
+                .setCorrelationId("valid-put")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("orders")
+                        .setItem(Item.newBuilder().setKey(key).setAttributes(nestedAttributes())))
+                .build(),
+            ItemRequest.newBuilder()
+                .setCorrelationId("missing-get")
+                .setGetItem(ItemRequest.GetItem.newBuilder().setTable("unknown_table").setKey(key))
+                .build(),
+            ItemRequest.newBuilder()
+                .setCorrelationId("missing-query")
+                .setQuery(
+                    ItemRequest.Query.newBuilder()
+                        .setTable("unknown_table")
+                        .setPartitionKey("user123")
+                        .setLimit(10))
+                .build(),
+            ItemRequest.newBuilder()
+                .setCorrelationId("missing-delete")
+                .setDeleteItem(
+                    ItemRequest.DeleteItem.newBuilder().setTable("unknown_table").setKey(key))
+                .build());
+
+    // when
+    List<ItemResponse> responses = processItems(requests);
+
+    // then
+    assertEquals(5, responses.size());
+    ItemResponse invalidPut = responses.get(0);
+    assertEquals("invalid-put", invalidPut.getCorrelationId());
+    assertEquals(1, invalidPut.getErrors().getErrorCount());
+    assertEquals(
+        "Table name \"default\" is reserved", invalidPut.getErrors().getError(0).getMessage());
+    assertTrue(responses.get(1).hasPutItemResponse(), () -> "no put in " + responses.get(1));
+    assertTrue(responses.get(2).hasGetItemResponse(), () -> "no get in " + responses.get(2));
+    assertTrue(responses.get(2).getGetItemResponse().hasItemNotFound());
+    assertTrue(responses.get(3).hasQueryResponse(), () -> "no query in " + responses.get(3));
+    assertTrue(responses.get(3).getQueryResponse().hasItemsQueryResult());
+    assertEquals(0, responses.get(3).getQueryResponse().getItemsQueryResult().getItemsCount());
+    assertEquals(key, responses.get(4).getDeleteItemResponse().getKey());
+    // only the valid table written to is created
+    assertEquals(List.of("default", "orders"), columnFamilyNames());
+  }
+
+  @Test
+  void storedNonConformingNamesAreRejectedOverGrpc() throws Exception {
+    // given: families the engine stored before the name rule existed
+    Map<String, Object> attributes = new HashMap<>();
+    attributes.put("message", "Hello World");
+    String[] storedNames = {"ab", "caf\u00e9"};
+    for (String name : storedNames) {
+      roxDB.putItem(
+          name,
+          new com.github.lukaszbudnik.roxdb.rocksdb.Item(
+              new com.github.lukaszbudnik.roxdb.rocksdb.Key("user123", "profile"), attributes));
+    }
+    List<ItemRequest> requests =
+        List.of(storedNames).stream()
+            .map(name ->
+                ItemRequest.newBuilder()
+                    .setCorrelationId(name)
+                    .setGetItem(
+                        ItemRequest.GetItem.newBuilder()
+                            .setTable(name)
+                            .setKey(
+                                Key.newBuilder().setPartitionKey("user123").setSortKey("profile")))
+                    .build())
+            .toList();
+
+    // when
+    List<ItemResponse> responses = processItems(requests);
+
+    // then
+    for (int i = 0; i < storedNames.length; i++) {
+      ItemResponse response = responses.get(i);
+      assertEquals(storedNames[i], response.getCorrelationId());
+      assertEquals(
+          "Table name must be 3-255 characters and contain only letters, digits, '_', '.', and '-'",
+          response.getErrors().getError(0).getMessage());
+    }
+    assertTrue(columnFamilyNames().containsAll(List.of(storedNames)));
+  }
+
+  // sends the requests on one stream and returns the responses in arrival order
+  private List<ItemResponse> processItems(List<ItemRequest> requests) throws Exception {
+    List<ItemResponse> responses = new CopyOnWriteArrayList<>();
+    CompletableFuture<Status> streamStatus = new CompletableFuture<>();
+    StreamObserver<ItemRequest> requestObserver =
+        asyncStub.processItems(
+            new StreamObserver<>() {
+              @Override
+              public void onNext(ItemResponse response) {
+                responses.add(response);
+              }
+
+              @Override
+              public void onError(Throwable t) {
+                streamStatus.complete(Status.fromThrowable(t));
+              }
+
+              @Override
+              public void onCompleted() {
+                streamStatus.complete(Status.OK);
+              }
+            });
+    requests.forEach(requestObserver::onNext);
+    requestObserver.onCompleted();
+    Status status = streamStatus.get(5, TimeUnit.SECONDS);
+    assertEquals(Status.Code.OK, status.getCode(), () -> "stream failed: " + status);
+    return responses;
+  }
+
+  // Lists the column families on disk, sorted; names are decoded the way they were encoded.
+  private List<String> columnFamilyNames() throws RocksDBException {
+    try (Options options = new Options()) {
+      return RocksDB.listColumnFamilies(options, dbPath.toString()).stream()
+          .map(name -> new String(name, Charset.defaultCharset()))
+          .sorted()
+          .toList();
+    }
   }
 
   private static Struct nestedAttributes() {

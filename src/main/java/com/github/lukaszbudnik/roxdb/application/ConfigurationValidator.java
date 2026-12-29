@@ -13,6 +13,26 @@ public class ConfigurationValidator {
     validateFile(config.openTelemetryConfig(), "OpenTelemetry config");
     validateTLSConfiguration(
         config.tlsCertificatePath(), config.tlsPrivateKeyPath(), config.tlsCertificateChainPath());
+    validateQueryLimits(config.queryDefaultLimit(), config.queryMaxLimit());
+  }
+
+  void validateQueryLimits(int queryDefaultLimit, int queryMaxLimit) {
+    if (queryDefaultLimit <= 0) {
+      logger.error(
+          "Invalid query default limit: {}. Must be a positive integer", queryDefaultLimit);
+      throw new IllegalArgumentException("Query default limit must be positive");
+    }
+    if (queryMaxLimit <= 0) {
+      logger.error("Invalid query max limit: {}. Must be a positive integer", queryMaxLimit);
+      throw new IllegalArgumentException("Query max limit must be positive");
+    }
+    if (queryDefaultLimit > queryMaxLimit) {
+      logger.error(
+          "Invalid query limits: default ({}) cannot exceed max ({})",
+          queryDefaultLimit,
+          queryMaxLimit);
+      throw new IllegalArgumentException("Query default limit cannot exceed query max limit");
+    }
   }
 
   void validatePort(int port) {

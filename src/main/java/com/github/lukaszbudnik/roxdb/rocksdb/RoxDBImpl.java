@@ -158,7 +158,7 @@ public class RoxDBImpl implements RoxDB {
       putItem(tableName, item);
       return;
     }
-    TransactionContext.validateCondition(condition);
+    ConditionExpressionEvaluator.requireValid(condition);
     executeTransaction(txCtx -> txCtx.put(tableName, item, condition));
   }
 
@@ -189,7 +189,7 @@ public class RoxDBImpl implements RoxDB {
       updateItem(tableName, item);
       return;
     }
-    TransactionContext.validateCondition(condition);
+    ConditionExpressionEvaluator.requireValid(condition);
     executeTransaction(txCtx -> txCtx.update(tableName, item, condition));
   }
 
@@ -328,7 +328,7 @@ public class RoxDBImpl implements RoxDB {
       deleteItem(tableName, key);
       return;
     }
-    TransactionContext.validateCondition(condition);
+    ConditionExpressionEvaluator.requireValid(condition);
     Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
     if (columnFamily.isEmpty()) {
       if (!ConditionExpressionEvaluator.evaluate(condition, null)) {

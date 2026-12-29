@@ -3,6 +3,8 @@ package com.github.lukaszbudnik.roxdb.condition;
 import com.ezylang.evalex.config.ExpressionConfiguration;
 import com.ezylang.evalex.data.EvaluationValue;
 import com.ezylang.evalex.data.EvaluationValue.DataType;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -25,28 +27,46 @@ final class ConditionValues {
   /**
    * Safely converts arbitrary Java values (from RocksDB items or Protobuf Struct parameters) into
    * {@link EvaluationValue} without throwing on non-finite floats/doubles, null map keys, or
-   * unsupported Java types.
+   * unsupported Java types (including non-standard {@link Number} subclasses).
    */
-  static EvaluationValue toEvaluationValue(Object value, ExpressionConfiguration config) {
+  static EvaluationValue toEvaluationValue(Object value) {
     if (value == null) {
       return EvaluationValue.NULL_VALUE;
     }
-    if (value instanceof EvaluationValue evaluationValue) {
-      return evaluationValue;
+    if (value instanceof String s) {
+      return EvaluationValue.stringValue(s);
+    }
+    if (value instanceof Boolean b) {
+      return EvaluationValue.booleanValue(b);
+    }
+    if (value instanceof BigDecimal bd) {
+      return EvaluationValue.numberValue(bd);
+    }
+    if (value instanceof BigInteger bi) {
+      return EvaluationValue.numberValue(
+          new BigDecimal(bi, ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
     }
     if (value instanceof Double d) {
-      return Double.isFinite(d) ? EvaluationValue.of(d, config) : EvaluationValue.UNDEFINED;
+      return Double.isFinite(d)
+          ? EvaluationValue.numberValue(
+              new BigDecimal(Double.toString(d), ExpressionConfiguration.DEFAULT_MATH_CONTEXT))
+          : EvaluationValue.UNDEFINED;
     }
     if (value instanceof Float f) {
-      return Float.isFinite(f) ? EvaluationValue.of(f, config) : EvaluationValue.UNDEFINED;
+      return Float.isFinite(f)
+          ? EvaluationValue.numberValue(BigDecimal.valueOf(f))
+          : EvaluationValue.UNDEFINED;
     }
-    if (value instanceof Number || value instanceof String || value instanceof Boolean) {
-      return EvaluationValue.of(value, config);
+    if (value instanceof Long l) {
+      return EvaluationValue.numberValue(BigDecimal.valueOf(l));
+    }
+    if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
+      return EvaluationValue.numberValue(BigDecimal.valueOf(((Number) value).longValue()));
     }
     if (value instanceof List<?> list) {
       List<EvaluationValue> converted = new ArrayList<>(list.size());
       for (Object elem : list) {
-        converted.add(toEvaluationValue(elem, config));
+        converted.add(toEvaluationValue(elem));
       }
       return EvaluationValue.arrayValue(converted);
     }
@@ -54,7 +74,7 @@ final class ConditionValues {
       Map<String, EvaluationValue> converted = new HashMap<>(map.size());
       for (Map.Entry<?, ?> entry : map.entrySet()) {
         if (entry.getKey() != null) {
-          converted.put(entry.getKey().toString(), toEvaluationValue(entry.getValue(), config));
+          converted.put(entry.getKey().toString(), toEvaluationValue(entry.getValue()));
         }
       }
       return EvaluationValue.structureValue(converted);

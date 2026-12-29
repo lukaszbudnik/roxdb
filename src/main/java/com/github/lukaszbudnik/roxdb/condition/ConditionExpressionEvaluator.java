@@ -1,41 +1,46 @@
 package com.github.lukaszbudnik.roxdb.condition;
 
 import com.ezylang.evalex.EvaluationException;
-import com.ezylang.evalex.Expression;
 import com.ezylang.evalex.config.ExpressionConfiguration;
 import com.ezylang.evalex.data.EvaluationValue;
 import com.ezylang.evalex.functions.FunctionIfc;
 import com.ezylang.evalex.operators.OperatorIfc;
 import com.ezylang.evalex.parser.ASTNode;
 import com.ezylang.evalex.parser.ParseException;
+import com.ezylang.evalex.parser.ShuntingYardConverter;
 import com.ezylang.evalex.parser.Token;
 import com.ezylang.evalex.parser.Token.TokenType;
+import com.ezylang.evalex.parser.Tokenizer;
 import com.github.lukaszbudnik.roxdb.rocksdb.Item;
 import com.github.lukaszbudnik.roxdb.rocksdb.ValidationResult;
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 
-/** Validates and evaluates DynamoDB-style condition expressions using a sandboxed EvalEx config. */
+/** Validates and evaluates DynamoDB-style condition expressions using a sandboxed EvalEx parser. */
 public final class ConditionExpressionEvaluator {
   public static final int MAX_EXPRESSION_LENGTH = 4096;
   static final int MAX_RECURSION_DEPTH = 64;
   private static final int AST_CACHE_MAX_SIZE = 256;
 
+  private enum NestingFrame {
+    GROUP_PAREN,
+    FUNC_PAREN,
+    ARRAY
+  }
+
   private static final Map<String, EvaluationValue> CONSTANTS = buildConstants();
-  private static final ExpressionConfiguration CONFIGURATION = buildConfiguration();
-  private static final Map<String, ASTNode> VALID_AST_CACHE =
-      new LinkedHashMap<>(AST_CACHE_MAX_SIZE, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, ASTNode> eldest) {
-          return size() > AST_CACHE_MAX_SIZE;
-        }
-      };
+  private static final ExpressionConfiguration PARSER_CONFIG = buildParserConfiguration();
+  private static final ConcurrentHashMap<String, ASTNode> VALID_AST_CACHE =
+      new ConcurrentHashMap<>();
 
   private ConditionExpressionEvaluator() {}
 
@@ -47,19 +52,14 @@ public final class ConditionExpressionEvaluator {
     return constants;
   }
 
-  private static ExpressionConfiguration buildConfiguration() {
+  private static ExpressionConfiguration buildParserConfiguration() {
     return ExpressionConfiguration.builder()
         .operatorDictionary(ConditionOperators.dictionary())
         .functionDictionary(ConditionFunctions.dictionary())
-        .dataAccessorSupplier(ItemEvaluationDataAccessor::new)
-        .defaultConstants(CONSTANTS)
-        .allowOverwriteConstants(false)
         .singleQuoteStringLiteralsAllowed(true)
         .implicitMultiplicationAllowed(false)
         .arraysAllowed(true)
         .structuresAllowed(true)
-        .lenientMode(true)
-        .maxRecursionDepth(MAX_RECURSION_DEPTH)
         .build();
   }
 
@@ -74,7 +74,7 @@ public final class ConditionExpressionEvaluator {
     }
 
     String expr = conditionExpression.get();
-    if (getCachedAst(expr) != null) {
+    if (VALID_AST_CACHE.containsKey(expr)) {
       return List.of();
     }
 
@@ -86,11 +86,16 @@ public final class ConditionExpressionEvaluator {
     return errors;
   }
 
+  public static void requireValid(Condition condition) {
+    Objects.requireNonNull(condition, "Condition cannot be null");
+    getValidatedAst(condition.expression());
+  }
+
   public static boolean evaluate(Condition condition, Item existingItem) {
     Objects.requireNonNull(condition, "Condition cannot be null");
     ASTNode root = getValidatedAst(condition.expression());
     ItemEvaluationDataAccessor accessor =
-        new ItemEvaluationDataAccessor(existingItem, condition.parameters(), CONFIGURATION);
+        new ItemEvaluationDataAccessor(existingItem, condition.parameters());
 
     try {
       EvaluationValue result = evaluateNode(root, accessor, 0);
@@ -101,7 +106,7 @@ public final class ConditionExpressionEvaluator {
   }
 
   private static ASTNode getValidatedAst(String expr) {
-    ASTNode cached = getCachedAst(expr);
+    ASTNode cached = VALID_AST_CACHE.get(expr);
     if (cached != null) {
       return cached;
     }
@@ -114,16 +119,11 @@ public final class ConditionExpressionEvaluator {
     return root;
   }
 
-  private static ASTNode getCachedAst(String expr) {
-    synchronized (VALID_AST_CACHE) {
-      return VALID_AST_CACHE.get(expr);
-    }
-  }
-
   private static void cacheAst(String expr, ASTNode ast) {
-    synchronized (VALID_AST_CACHE) {
-      VALID_AST_CACHE.put(expr, ast);
+    if (VALID_AST_CACHE.size() >= AST_CACHE_MAX_SIZE) {
+      VALID_AST_CACHE.clear();
     }
+    VALID_AST_CACHE.putIfAbsent(expr, ast);
   }
 
   private static ASTNode parseAndValidate(String expr, List<ValidationResult> errors) {
@@ -141,11 +141,28 @@ public final class ConditionExpressionEvaluator {
       return null;
     }
 
-    ASTNode root;
+    List<Token> tokens;
     try {
-      root = new Expression(expr, CONFIGURATION).getAbstractSyntaxTree();
+      tokens = new Tokenizer(expr, PARSER_CONFIG).parse();
     } catch (ParseException e) {
       errors.add(new ValidationResult(false, "Invalid condition expression: " + e.getMessage()));
+      return null;
+    }
+
+    String tokenError = validateTokenStructure(tokens);
+    if (tokenError != null) {
+      errors.add(new ValidationResult(false, "Invalid condition expression: " + tokenError));
+      return null;
+    }
+
+    ASTNode root;
+    try {
+      root = new ShuntingYardConverter(expr, tokens, PARSER_CONFIG).toAbstractSyntaxTree();
+    } catch (ParseException e) {
+      errors.add(new ValidationResult(false, "Invalid condition expression: " + e.getMessage()));
+      return null;
+    } catch (NoSuchElementException e) {
+      errors.add(new ValidationResult(false, "Invalid condition expression: malformed syntax"));
       return null;
     }
 
@@ -156,8 +173,96 @@ public final class ConditionExpressionEvaluator {
       return null;
     }
 
-    validateAstNode(root, 0, errors);
+    validateAstNode(root, 0, errors, new boolean[] {false});
     return errors.isEmpty() ? root : null;
+  }
+
+  /**
+   * Pre-validates bracket/parenthesis pairing, comma slots, prefix/infix operand presence, and
+   * structure-separator targets so malformed token sequences never hit EvalEx's unchecked {@code
+   * ArrayDeque.pop()} or silently mis-parse across delimiters.
+   */
+  private static String validateTokenStructure(List<Token> tokens) {
+    if (tokens.isEmpty()) {
+      return "expression cannot be empty";
+    }
+    Deque<NestingFrame> frames = new ArrayDeque<>();
+    for (int i = 0; i < tokens.size(); i++) {
+      Token current = tokens.get(i);
+      Token previous = i > 0 ? tokens.get(i - 1) : null;
+      Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
+      TokenType type = current.getType();
+      TokenType nextType = next != null ? next.getType() : null;
+
+      switch (type) {
+        case BRACE_OPEN -> {
+          boolean isFuncCall = previous != null && previous.getType() == TokenType.FUNCTION;
+          frames.push(isFuncCall ? NestingFrame.FUNC_PAREN : NestingFrame.GROUP_PAREN);
+          if (nextType == null) {
+            return "unclosed parenthesis";
+          }
+          if (nextType == TokenType.BRACE_CLOSE && !isFuncCall) {
+            return "empty parentheses are not allowed";
+          }
+          if (nextType == TokenType.COMMA || nextType == TokenType.ARRAY_CLOSE) {
+            return "unexpected token '" + next.getValue() + "' after '('";
+          }
+        }
+        case ARRAY_OPEN -> {
+          frames.push(NestingFrame.ARRAY);
+          if (nextType == null
+              || nextType == TokenType.ARRAY_CLOSE
+              || nextType == TokenType.BRACE_CLOSE
+              || nextType == TokenType.COMMA) {
+            return "missing array index expression";
+          }
+        }
+        case BRACE_CLOSE -> {
+          if (frames.isEmpty() || frames.peek() == NestingFrame.ARRAY) {
+            return "mismatched parentheses or brackets";
+          }
+          frames.pop();
+        }
+        case ARRAY_CLOSE -> {
+          if (frames.isEmpty() || frames.peek() != NestingFrame.ARRAY) {
+            return "mismatched parentheses or brackets";
+          }
+          frames.pop();
+        }
+        case COMMA -> {
+          if (frames.isEmpty() || frames.peek() != NestingFrame.FUNC_PAREN) {
+            return "unexpected comma outside function arguments";
+          }
+          if (nextType == null
+              || nextType == TokenType.BRACE_CLOSE
+              || nextType == TokenType.COMMA
+              || nextType == TokenType.ARRAY_CLOSE) {
+            return "missing function argument";
+          }
+        }
+        case PREFIX_OPERATOR, INFIX_OPERATOR -> {
+          if (nextType == null
+              || nextType == TokenType.BRACE_CLOSE
+              || nextType == TokenType.ARRAY_CLOSE
+              || nextType == TokenType.COMMA
+              || nextType == TokenType.INFIX_OPERATOR) {
+            return "missing operand for operator '" + current.getValue() + "'";
+          }
+        }
+        case STRUCTURE_SEPARATOR -> {
+          if (nextType != TokenType.VARIABLE_OR_CONSTANT) {
+            return "expected attribute name after '.'";
+          }
+        }
+        default -> {
+          // literals, identifiers, functions validated by ShuntingYardConverter and AST checks
+        }
+      }
+    }
+    if (!frames.isEmpty()) {
+      return "unclosed parenthesis or bracket";
+    }
+    return null;
   }
 
   private static boolean isStaticallyNonBooleanRoot(ASTNode root) {
@@ -172,20 +277,25 @@ public final class ConditionExpressionEvaluator {
     };
   }
 
-  private static void validateAstNode(ASTNode node, int depth, List<ValidationResult> errors) {
+  private static void validateAstNode(
+      ASTNode node, int depth, List<ValidationResult> errors, boolean[] depthExceededReported) {
     if (depth > MAX_RECURSION_DEPTH) {
-      errors.add(
-          new ValidationResult(
-              false,
-              "Invalid condition expression: expression exceeds maximum nesting depth of "
-                  + MAX_RECURSION_DEPTH));
+      if (!depthExceededReported[0]) {
+        depthExceededReported[0] = true;
+        errors.add(
+            new ValidationResult(
+                false,
+                "Invalid condition expression: expression exceeds maximum nesting depth of "
+                    + MAX_RECURSION_DEPTH));
+      }
       return;
     }
 
     Token token = node.getToken();
     if (token.getType() == TokenType.NUMBER_LITERAL) {
       try {
-        EvaluationValue.numberOfString(token.getValue(), CONFIGURATION.getMathContext());
+        EvaluationValue.numberOfString(
+            token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT);
       } catch (NumberFormatException | ArithmeticException e) {
         errors.add(
             new ValidationResult(
@@ -226,7 +336,7 @@ public final class ConditionExpressionEvaluator {
     }
 
     for (ASTNode child : node.getParameters()) {
-      validateAstNode(child, depth + 1, errors);
+      validateAstNode(child, depth + 1, errors, depthExceededReported);
     }
   }
 
@@ -255,7 +365,8 @@ public final class ConditionExpressionEvaluator {
     Token token = node.getToken();
     return switch (token.getType()) {
       case NUMBER_LITERAL ->
-          EvaluationValue.numberOfString(token.getValue(), CONFIGURATION.getMathContext());
+          EvaluationValue.numberOfString(
+              token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT);
       case STRING_LITERAL -> EvaluationValue.stringValue(token.getValue());
       case VARIABLE_OR_CONSTANT -> {
         EvaluationValue constant = CONSTANTS.get(token.getValue());

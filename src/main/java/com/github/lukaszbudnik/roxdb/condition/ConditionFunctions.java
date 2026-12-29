@@ -58,8 +58,7 @@ final class ConditionFunctions {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      return evaluateWithContext(
-          (ItemEvaluationDataAccessor) expression.getDataAccessor(), parameterValues);
+      throw new UnsupportedOperationException("Evaluated via evaluateWithContext");
     }
   }
 
@@ -85,7 +84,7 @@ final class ConditionFunctions {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      return EvaluationValue.booleanValue(negate);
+      throw new UnsupportedOperationException("Evaluated via evaluatePath");
     }
   }
 
@@ -168,14 +167,13 @@ final class ConditionFunctions {
         }
         current = map.get(segment);
       }
-      return ConditionValues.toEvaluationValue(current, accessor.configuration());
+      return ConditionValues.toEvaluationValue(current);
     }
 
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      return evaluateWithContext(
-          (ItemEvaluationDataAccessor) expression.getDataAccessor(), parameterValues);
+      throw new UnsupportedOperationException("Evaluated via evaluateWithContext");
     }
   }
 }

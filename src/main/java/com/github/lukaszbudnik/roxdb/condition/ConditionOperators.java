@@ -117,8 +117,7 @@ final class ConditionOperators {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token operatorToken, EvaluationValue... operands) {
-      return EvaluationValue.booleanValue(
-          ConditionValues.isTruthy(operands[0]) && ConditionValues.isTruthy(operands[1]));
+      throw new UnsupportedOperationException("Evaluated via evaluateLazy");
     }
   }
 
@@ -137,8 +136,7 @@ final class ConditionOperators {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token operatorToken, EvaluationValue... operands) {
-      return EvaluationValue.booleanValue(
-          ConditionValues.isTruthy(operands[0]) || ConditionValues.isTruthy(operands[1]));
+      throw new UnsupportedOperationException("Evaluated via evaluateLazy");
     }
   }
 

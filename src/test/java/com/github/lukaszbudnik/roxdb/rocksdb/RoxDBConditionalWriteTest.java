@@ -102,6 +102,15 @@ class RoxDBConditionalWriteTest {
   void conditionalUpdateUpsertsMissingItemAndRejectsInvalidJavaApiCondition()
       throws RocksDBException {
     Key newKey = new Key("user#2", "profile");
+    assertThrows(
+        ConditionCheckFailedException.class,
+        () ->
+            roxDB.updateItem(
+                TABLE,
+                new Item(newKey, new HashMap<>(Map.of("status", "NEVER"))),
+                Condition.of("item_exists()")));
+    assertNull(roxDB.getItem(TABLE, newKey));
+
     roxDB.updateItem(
         TABLE,
         new Item(newKey, new HashMap<>(Map.of("status", "CREATED"))),
@@ -115,6 +124,11 @@ class RoxDBConditionalWriteTest {
                 TABLE,
                 new Item(newKey, new HashMap<>(Map.of("a", 1.0))),
                 Condition.of("invalid ==")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            roxDB.updateItem(
+                TABLE, new Item(newKey, new HashMap<>(Map.of("a", 1.0))), Condition.of("size(+)")));
     assertThrows(
         IllegalArgumentException.class,
         () -> roxDB.deleteItem(TABLE, newKey, Condition.of("0x == 1")));

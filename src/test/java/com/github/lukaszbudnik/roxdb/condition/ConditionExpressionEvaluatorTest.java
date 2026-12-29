@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -179,6 +180,10 @@ class ConditionExpressionEvaluatorTest {
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("true || missing.deep.field = 1"), item));
+    // Precedence without parentheses: AND binds tighter than OR
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(Condition.of("true OR false AND false"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("false AND true OR true"), item));
     // Non-boolean dynamic attribute as root evaluates false safely
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("status"), item));
 
@@ -193,10 +198,10 @@ class ConditionExpressionEvaluatorTest {
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("-status == 0"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("+status == 0"), item));
 
-    // BigDecimal exponent overflow in +/- returns false safely without throwing
+    // BigDecimal exponent overflow in +/- triggers ArithmeticException and returns false safely
     assertFalse(
         ConditionExpressionEvaluator.evaluate(
-            Condition.of("1e2147483647 + 1e2147483647 == 1"), item));
+            Condition.of("9e2147483647 + 9e2147483647 == 1"), item));
 
     // Attributes named e / pi are NOT shadowed by math constants
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("e == 10 && pi == 20"), item));
@@ -330,6 +335,7 @@ class ConditionExpressionEvaluatorTest {
     attrs.put("infVal", Double.POSITIVE_INFINITY);
     attrs.put("negInfVal", Double.NEGATIVE_INFINITY);
     attrs.put("floatNan", Float.NaN);
+    attrs.put("atomicNum", new AtomicInteger(5));
     attrs.put("unsupportedSet", Set.of("a", "b"));
     Map<Object, Object> mapWithNullKey = new HashMap<>();
     mapWithNullKey.put(null, "ignored");
@@ -345,6 +351,7 @@ class ConditionExpressionEvaluatorTest {
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("infVal > 0"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("negInfVal < 0"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("floatNan == 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("atomicNum == 5"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("unsupportedSet == 'a'"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("weirdMap.ok == 'yes'"), item));
 
@@ -362,6 +369,7 @@ class ConditionExpressionEvaluatorTest {
     Map<String, Object> attrs = new HashMap<>();
     attrs.put("email", "user@example.com");
     attrs.put("roles", List.of("admin", "editor"));
+    attrs.put("nums", Arrays.asList(1.0, 2.0, null));
     attrs.put("meta", Map.of("a", 1, "b", 2));
     attrs.put("count", 42);
     attrs.put("custom-key", Map.of("and", "reserved-value", "empty-leaf", "ok"));
@@ -385,6 +393,8 @@ class ConditionExpressionEvaluatorTest {
         ConditionExpressionEvaluator.evaluate(Condition.of("contains(email, 'other')"), item));
     assertTrue(
         ConditionExpressionEvaluator.evaluate(Condition.of("contains(roles, 'admin')"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("contains(nums, 2)"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("contains(nums, null)"), item));
     assertFalse(
         ConditionExpressionEvaluator.evaluate(Condition.of("contains(roles, 'guest')"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("contains(count, 4)"), item));
@@ -479,6 +489,23 @@ class ConditionExpressionEvaluatorTest {
         "0x == 1",
         "1e9999999999 == 1",
         "1e-2147483649 == 1",
+        "size(+)",
+        "size(-)",
+        "attribute_exists(!)",
+        "item_exists(NOT)",
+        "contains(-)",
+        "a[()]",
+        "a[(1])",
+        "contains(a[1), 'x')",
+        "attribute_exists(a, b[()])",
+        "item_exists(,)",
+        "item_exists(())",
+        "size(a, +) == 5",
+        "contains(a, b, +)",
+        "a.(1+2)",
+        "a.size(x)",
+        "a[]",
+        "a[1, 2]",
         "RANDOM() > 0",
         "STR_MATCHES(status, '.*')",
         "2 ^ 100 > 0",

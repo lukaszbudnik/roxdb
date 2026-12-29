@@ -1590,6 +1590,35 @@ class RoxDBGrpcServiceTest {
         TABLE_RESERVED_MESSAGE,
         "Partition key cannot be blank",
         "Condition expression cannot be empty");
+
+    // Verify multi-item TransactWriteItems reports table -> key -> condition errors in order
+    ItemRequest multiTxErrorReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("multi-tx-err")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("Default")
+                                    .setItem(validItem())
+                                    .setConditionExpression("size(+)")))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("users")
+                                    .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1"))
+                                    .setConditionExpression("   "))))
+            .build();
+    assertErrors(
+        processItems(multiTxErrorReq),
+        "multi-tx-err",
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Invalid condition expression: missing operand for operator '+'",
+        "Condition expression cannot be empty");
     verifyNoInteractions(roxDB);
 
     doThrow(

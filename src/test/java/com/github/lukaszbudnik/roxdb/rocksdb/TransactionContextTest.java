@@ -188,6 +188,7 @@ class TransactionContextTest {
         ConditionCheckFailedException.class,
         () -> context.update(TABLE, item, Condition.of("status == 'CLOSED'")));
     assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction, times(1)).put(eq(columnFamily), any(byte[].class), any(byte[].class));
 
     // Conditional delete succeeds on matching item
     context.delete(TABLE, KEY, Condition.of("status == 'OPEN'"));

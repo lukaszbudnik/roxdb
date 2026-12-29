@@ -5,9 +5,7 @@ import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDBException;
@@ -35,7 +33,7 @@ public class TransactionContext {
       put(tableName, item);
       return;
     }
-    validateCondition(condition);
+    ConditionExpressionEvaluator.requireValid(condition);
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(item.key());
     Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
@@ -44,24 +42,21 @@ public class TransactionContext {
   }
 
   public void update(String tableName, Item item) throws RocksDBException {
+    update(tableName, item, null);
+  }
+
+  public void update(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition != null) {
+      ConditionExpressionEvaluator.requireValid(condition);
+    }
     // exclusive read: concurrent updates of the same item wait for each other instead of
     // upgrading shared locks, which can time out on the write
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(item.key());
     Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
-    mergeAndPut(cfHandle, keyBytes, item, existingItem);
-  }
-
-  public void update(String tableName, Item item, Condition condition) throws RocksDBException {
-    if (condition == null) {
-      update(tableName, item);
-      return;
+    if (condition != null) {
+      checkCondition(tableName, item.key(), condition, existingItem);
     }
-    validateCondition(condition);
-    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
-    byte[] keyBytes = SerDeUtils.serializeKey(item.key());
-    Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
-    checkCondition(tableName, item.key(), condition, existingItem);
     mergeAndPut(cfHandle, keyBytes, item, existingItem);
   }
 
@@ -76,7 +71,7 @@ public class TransactionContext {
       delete(tableName, key);
       return;
     }
-    validateCondition(condition);
+    ConditionExpressionEvaluator.requireValid(condition);
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(key);
     Item existingItem = readRaw(cfHandle, keyBytes, key, true);
@@ -159,14 +154,6 @@ public class TransactionContext {
           new String(keyBytes, StandardCharsets.UTF_8));
     }
     return item;
-  }
-
-  static void validateCondition(Condition condition) {
-    List<ValidationResult> errors =
-        ConditionExpressionEvaluator.validate(Optional.of(condition.expression()), false);
-    if (!errors.isEmpty()) {
-      throw new IllegalArgumentException(errors.get(0).errorMessage());
-    }
   }
 
   private static void checkCondition(

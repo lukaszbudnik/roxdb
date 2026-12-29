@@ -779,6 +779,179 @@ class RoxDBImplTest {
   }
 
   @Test
+  void queryExclusiveStartMissingKeyAndPastEndBoundary() throws RocksDBException {
+    for (String sk : List.of("a", "c", "e")) {
+      roxdb.putItem("users", new Item(new Key("user#1", sk), singleAttribute("sk", sk)));
+    }
+    // Sibling partition whose UTF-8 key sorts immediately after user#1\u001F
+    roxdb.putItem("users", new Item(new Key("user#10", "a"), singleAttribute("sk", "a")));
+    // Higher partition key so some seeks remain valid on another partition while others hit EOF
+    roxdb.putItem("users", new Item(new Key("user#2", "m"), singleAttribute("sk", "m")));
+
+    // Exclusive start on missing key "b" returns ["c", "e"], not skipping "c"
+    List<Item> afterB =
+        roxdb.query(
+            "users", "user#1", 10, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("b"))));
+    Assertions.assertEquals(
+        List.of("c", "e"), afterB.stream().map(i -> i.key().sortKey()).toList());
+
+    // Exclusive start before all keys returns ["a", "c", "e"]
+    List<Item> afterZero =
+        roxdb.query(
+            "users", "user#1", 10, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("0"))));
+    Assertions.assertEquals(
+        List.of("a", "c", "e"), afterZero.stream().map(i -> i.key().sortKey()).toList());
+
+    // Exclusive start greater than all keys in partition when sibling partition exists
+    List<Item> afterZInPartition =
+        roxdb.query(
+            "users", "user#1", 10, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("z"))));
+    Assertions.assertTrue(afterZInPartition.isEmpty());
+
+    // Exclusive start greater than all keys in the entire table (iterator.isValid() == false)
+    List<Item> afterEof =
+        roxdb.query(
+            "users", "user#9", 10, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("z"))));
+    Assertions.assertTrue(afterEof.isEmpty());
+
+    // Exclusive start matching exact last key in the entire table
+    List<Item> afterLast =
+        roxdb.query(
+            "users", "user#2", 10, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("m"))));
+    Assertions.assertTrue(afterLast.isEmpty());
+  }
+
+  @Test
+  void querySinglePointAndInvertedRanges() throws RocksDBException {
+    for (String sk : List.of("a", "c", "e")) {
+      roxdb.putItem("users", new Item(new Key("pk", sk), singleAttribute("sk", sk)));
+    }
+
+    Assertions.assertEquals(
+        List.of("c"),
+        roxdb
+            .query(
+                "users",
+                "pk",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("c"), RangeBoundary.inclusive("c"))))
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "users",
+                "pk",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.exclusive("c"), RangeBoundary.inclusive("c"))))
+            .isEmpty());
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "users",
+                "pk",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("c"), RangeBoundary.exclusive("c"))))
+            .isEmpty());
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "users",
+                "pk",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.exclusive("c"), RangeBoundary.exclusive("c"))))
+            .isEmpty());
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "users",
+                "pk",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("z"), RangeBoundary.inclusive("a"))))
+            .isEmpty());
+  }
+
+  @Test
+  void queryUtf8RegexMetacharsAndSupplementaryCodePoints() throws RocksDBException {
+    List<String> keys = List.of("a.b[0]+*", "caf\u00e9", "\uE000", "\uD83D\uDE80");
+    for (String sk : keys) {
+      roxdb.putItem("users", new Item(new Key("utf8", sk), singleAttribute("sk", sk)));
+    }
+
+    // In unsigned UTF-8 byte order: "a.b[0]+*" < "café" < U+E000 (EF 80 80) < 🚀 (F0 9F 9A 80)
+    List<Item> all = roxdb.query("users", "utf8", 10, Optional.empty());
+    Assertions.assertEquals(keys, all.stream().map(i -> i.key().sortKey()).toList());
+
+    // End bound at U+E000 inclusive must include U+E000 and exclude 🚀 (opposite of UTF-16 order)
+    List<Item> upToBmp =
+        roxdb.query(
+            "users", "utf8", 10, Optional.of(SortKeyRange.to(RangeBoundary.inclusive("\uE000"))));
+    Assertions.assertEquals(
+        List.of("a.b[0]+*", "caf\u00e9", "\uE000"),
+        upToBmp.stream().map(i -> i.key().sortKey()).toList());
+
+    // Null Optional behaves like empty Optional
+    Assertions.assertEquals(4, roxdb.query("users", "utf8", 10, null).size());
+  }
+
+  @Test
+  void queryLimitSemanticsAndCustomBounds(@TempDir Path customDir) throws RocksDBException {
+    for (int i = 0; i < 150; i++) {
+      String sk = String.format("item%04d", i);
+      roxdb.putItem("paged", new Item(new Key("pk", sk), singleAttribute("idx", i)));
+    }
+
+    // limit == 0 uses DEFAULT_QUERY_LIMIT (100)
+    List<Item> defaultPage = roxdb.query("paged", "pk", 0, Optional.empty());
+    Assertions.assertEquals(RoxDBImpl.DEFAULT_QUERY_LIMIT, defaultPage.size());
+    Assertions.assertEquals("item0000", defaultPage.get(0).key().sortKey());
+    Assertions.assertEquals("item0099", defaultPage.get(99).key().sortKey());
+
+    // negative limit fails on existing and missing tables without creating a column family
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> roxdb.query("paged", "pk", -1, Optional.empty()));
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> roxdb.query("missing", "pk", -5, Optional.empty()));
+    Assertions.assertTrue(roxdb.getColumnFamily("missing").isEmpty());
+
+    // Custom default and max limits
+    try (RoxDBImpl customDb = new RoxDBImpl(customDir.toString(), 5, 12)) {
+      for (int i = 0; i < 20; i++) {
+        String sk = String.format("k%02d", i);
+        customDb.putItem("paged", new Item(new Key("pk", sk), singleAttribute("idx", i)));
+      }
+      Assertions.assertEquals(5, customDb.query("paged", "pk", 0, Optional.empty()).size());
+      Assertions.assertEquals(12, customDb.query("paged", "pk", 50, Optional.empty()).size());
+      Assertions.assertEquals(8, customDb.query("paged", "pk", 8, Optional.empty()).size());
+    }
+
+    // Invalid constructor limit bounds fail before opening RocksDB
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> new RoxDBImpl(customDir.toString(), 0, 10));
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> new RoxDBImpl(customDir.toString(), 10, 0));
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> new RoxDBImpl(customDir.toString(), 15, 10));
+
+    // Closed DB rejects query
+    roxdb.close();
+    Assertions.assertThrows(
+        IllegalStateException.class, () -> roxdb.query("paged", "pk", 1, Optional.empty()));
+  }
+
+  @Test
   void closeReleasesOpenedAndCreatedHandles() throws RocksDBException {
     ColumnFamilyHandle defaultHandle = roxdb.getColumnFamily("default").orElseThrow();
     ColumnFamilyHandle ordersHandle = roxdb.getOrCreateColumnFamily("orders");

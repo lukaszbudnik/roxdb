@@ -13,6 +13,8 @@ import org.slf4j.LoggerFactory;
 
 public class RoxDBImpl implements RoxDB {
   public static final char PARTITION_SORT_KEY_SEPARATOR = '\u001F';
+  public static final int DEFAULT_QUERY_LIMIT = 100;
+  public static final int DEFAULT_MAX_QUERY_LIMIT = 1000;
   private static final Logger logger = LoggerFactory.getLogger(RoxDBImpl.class);
 
   static {
@@ -20,6 +22,8 @@ public class RoxDBImpl implements RoxDB {
   }
 
   private final String dbPath;
+  private final int defaultQueryLimit;
+  private final int maxQueryLimit;
   private final TransactionDB db;
   private final Map<String, ColumnFamilyHandle> columnFamilies;
   private final DBOptions dbOptions;
@@ -31,9 +35,26 @@ public class RoxDBImpl implements RoxDB {
   private volatile boolean closed;
 
   public RoxDBImpl(String dbPath) throws RocksDBException {
+    this(dbPath, DEFAULT_QUERY_LIMIT, DEFAULT_MAX_QUERY_LIMIT);
+  }
+
+  public RoxDBImpl(String dbPath, int defaultQueryLimit, int maxQueryLimit)
+      throws RocksDBException {
+    if (defaultQueryLimit <= 0) {
+      throw new IllegalArgumentException("Query default limit must be positive");
+    }
+    if (maxQueryLimit <= 0) {
+      throw new IllegalArgumentException("Query max limit must be positive");
+    }
+    if (defaultQueryLimit > maxQueryLimit) {
+      throw new IllegalArgumentException("Query default limit cannot exceed query max limit");
+    }
+
     logger.info("Initializing RocksDB instance at {}", dbPath);
 
     this.dbPath = dbPath;
+    this.defaultQueryLimit = defaultQueryLimit;
+    this.maxQueryLimit = maxQueryLimit;
 
     // Initialize column families
     this.columnFamilies = new ConcurrentHashMap<>();
@@ -79,7 +100,8 @@ public class RoxDBImpl implements RoxDB {
 
         // Map column family handles
         for (int i = 0; i < openedHandles.size(); i++) {
-          String cfName = new String(columnFamilyDescriptors.get(i).getName());
+          String cfName =
+              new String(columnFamilyDescriptors.get(i).getName(), StandardCharsets.UTF_8);
           columnFamilies.put(cfName, openedHandles.get(i));
         }
       }
@@ -124,7 +146,7 @@ public class RoxDBImpl implements RoxDB {
       if (cfHandle == null) {
         try (ColumnFamilyOptions cfOptions = new ColumnFamilyOptions()) {
           ColumnFamilyDescriptor cfDescriptor =
-              new ColumnFamilyDescriptor(tableName.getBytes(), cfOptions);
+              new ColumnFamilyDescriptor(tableName.getBytes(StandardCharsets.UTF_8), cfOptions);
           cfHandle = db.createColumnFamily(cfDescriptor);
         }
         columnFamilies.put(tableName, cfHandle);
@@ -231,6 +253,12 @@ public class RoxDBImpl implements RoxDB {
   public List<Item> query(
       String tableName, String partitionKey, int limit, Optional<SortKeyRange> sortKeyRange)
       throws RocksDBException {
+    ensureOpen();
+    if (limit < 0) {
+      throw new IllegalArgumentException("Query limit cannot be negative");
+    }
+    int effectiveLimit = (limit == 0) ? defaultQueryLimit : Math.min(limit, maxQueryLimit);
+
     List<Item> results = new ArrayList<>();
     Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
     if (columnFamily.isEmpty()) {
@@ -239,74 +267,64 @@ public class RoxDBImpl implements RoxDB {
     }
     ColumnFamilyHandle cfHandle = columnFamily.get();
 
-    Optional<RangeBoundary> startSortKey = Optional.empty();
-    if (sortKeyRange.isPresent()) {
-      startSortKey = sortKeyRange.get().start();
-    }
+    Optional<SortKeyRange> range = (sortKeyRange != null) ? sortKeyRange : Optional.empty();
+    Optional<RangeBoundary> startSortKey = range.flatMap(SortKeyRange::start);
+    Optional<RangeBoundary> endSortKey = range.flatMap(SortKeyRange::end);
 
-    Optional<RangeBoundary> endSortKey = Optional.empty();
-    if (sortKeyRange.isPresent()) {
-      endSortKey = sortKeyRange.get().end();
-    }
+    String partitionPrefix = partitionKey + PARTITION_SORT_KEY_SEPARATOR;
+    String seekKey = startSortKey.map(b -> partitionPrefix + b.value()).orElse(partitionPrefix);
+    byte[] seekKeyBytes = seekKey.getBytes(StandardCharsets.UTF_8);
+    byte[] endKeyBytes =
+        endSortKey
+            .map(b -> (partitionPrefix + b.value()).getBytes(StandardCharsets.UTF_8))
+            .orElse(null);
 
     // Create RocksDB iterator
     try (RocksIterator iterator = db.newIterator(cfHandle)) {
-      // Determine the starting point
-      String partitionPrefix = partitionKey + PARTITION_SORT_KEY_SEPARATOR;
-      String seekKey = partitionPrefix;
+      iterator.seek(seekKeyBytes);
 
-      if (sortKeyRange.isPresent() && sortKeyRange.get().start().isPresent()) {
-        seekKey += sortKeyRange.get().start().get().value();
-      }
-
-      iterator.seek(seekKey.getBytes());
-
-      // we move to the next record if start key range type is set to exclusive
-      if (startSortKey.isPresent() && startSortKey.get().type() == RangeType.EXCLUSIVE) {
+      // Advance past the start boundary only when valid and matching the exact exclusive key
+      if (iterator.isValid()
+          && startSortKey.isPresent()
+          && startSortKey.get().type() == RangeType.EXCLUSIVE
+          && Arrays.equals(iterator.key(), seekKeyBytes)) {
         iterator.next();
       }
 
       // Iterate through matching items
-      while (iterator.isValid() && results.size() < limit) {
-        String currentKey = new String(iterator.key());
+      while (iterator.isValid() && results.size() < effectiveLimit) {
+        byte[] currentKeyBytes = iterator.key();
+        String currentKey = new String(currentKeyBytes, StandardCharsets.UTF_8);
 
         // Check if we're still in the same partition
         if (!currentKey.startsWith(partitionPrefix)) {
           break;
         }
 
-        String currentSortKey = currentKey.split(String.valueOf(PARTITION_SORT_KEY_SEPARATOR))[1];
-
-        // Apply sort key range end condition if specified
-        if (endSortKey.isPresent() && currentSortKey.compareTo(endSortKey.get().value()) > 0) {
-          break;
-        }
-        // edge case for exact key match for exclusive end sort key
-        if (endSortKey.isPresent()
-            && endSortKey.get().type() == RangeType.EXCLUSIVE
-            && currentSortKey.compareTo(endSortKey.get().value()) == 0) {
-          break;
+        // Compare raw unsigned UTF-8 bytes to match RocksDB BytewiseComparator ordering
+        if (endKeyBytes != null) {
+          int cmp = Arrays.compareUnsigned(currentKeyBytes, endKeyBytes);
+          if (cmp > 0 || (cmp == 0 && endSortKey.get().type() == RangeType.EXCLUSIVE)) {
+            break;
+          }
         }
 
-        //        if (sortKeyEnd.isPresent() && currentSortKey.compareTo(sortKeyEnd.get()) > 0) {
-        //          break;
-        //        }
-
-        // Add matching item to results
+        String currentSortKey = currentKey.substring(partitionPrefix.length());
         Map<String, Object> attributes = SerDeUtils.deserializeAttributes(iterator.value());
-
         results.add(new Item(new Key(partitionKey, currentSortKey), attributes));
 
         iterator.next();
       }
+      iterator.status();
     }
 
     logger.debug(
-        "QueryResults for: {}{}{} limit {} found items: {}",
+        "QueryResults for: {}{}{} limit {} (effective {}) found items: {}",
         partitionKey,
         PARTITION_SORT_KEY_SEPARATOR,
-        sortKeyRange,
+        range,
         limit,
+        effectiveLimit,
         results.size());
 
     return results;

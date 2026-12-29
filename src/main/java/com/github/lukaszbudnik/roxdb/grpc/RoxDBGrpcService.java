@@ -117,7 +117,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       case QUERY ->
           combine(
               TableNameValidator.isValid(itemRequest.getQuery().getTable()),
-              validateQueryKeys(itemRequest.getQuery()));
+              validateQueryKeys(itemRequest.getQuery()),
+              validateQueryLimit(itemRequest.getQuery()));
       case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
       default -> throw new IllegalArgumentException("Operation not set");
     };
@@ -146,6 +147,13 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       return combined;
     }
     return singleNonEmpty != null ? singleNonEmpty : List.of();
+  }
+
+  private static List<ValidationResult> validateQueryLimit(ItemRequest.Query query) {
+    if (query.getLimit() < 0) {
+      return List.of(new ValidationResult(false, "Query limit cannot be negative"));
+    }
+    return List.of();
   }
 
   private List<ValidationResult> validateSingleKey(com.github.lukaszbudnik.roxdb.v1.Key key) {

@@ -47,7 +47,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (`Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
+- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -287,7 +287,7 @@ EOM
   - `UpdateItem`: merges provided attributes into the existing item, or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).
   - `GetItem`: returns the `Item` or `ItemNotFound`.
   - `DeleteItem`: deletes a single item by exact key.
-  - `Query`: scans a `partition_key` in ascending `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Pass a positive `limit` (`limit: 0`, the proto3 default, currently returns 0 items — see [ROADMAP.md](ROADMAP.md), item 1.3).
+  - `Query`: scans a `partition_key` in ascending UTF-8 byte `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Omitting `limit` (or sending `limit: 0`) returns up to `ROXDB_QUERY_DEFAULT_LIMIT` items (`100` by default); positive limits above `ROXDB_QUERY_MAX_LIMIT` (`1000` by default) are capped at that maximum; negative limits return `ItemResponse.Errors` (`code = 0`). *(Behavioral note: releases before [ROADMAP.md](ROADMAP.md) item 1.3 returned 0 items when `limit` was `0` and did not cap large limits — set `ROXDB_QUERY_MAX_LIMIT` if your workload requests pages larger than `1000`.)*
   - `TransactWriteItems`: applies a list of `put`, `update`, and `delete` writes atomically across one or more tables via RocksDB `TransactionDB`, rolling back all writes on failure. A successful response lists the key of every `put`, `update`, and `delete` item in `modifiedKeys`, including deletes of items that did not exist.
 - **Conditional Writes & Condition Expressions:** `PutItem`, `UpdateItem`, and `DeleteItem` (both standalone and inside `TransactWriteItems`) accept optional `condition_expression` (`string`) and optional `condition_params` (`google.protobuf.Struct`, exposed as `params.<name>`). Every conditional write runs atomically inside a RocksDB `TransactionDB` transaction using exclusive `getForUpdate` locking; a conditional `DeleteItem` against a non-existent table evaluates against a missing item without creating a column family.
   - **Supported operators:** `=` / `==`, `!=` / `<>`, `<`, `<=`, `>`, `>=`, `AND` / `&&`, `OR` / `||`, `NOT` / `!`, parentheses, unary/infix `+` and `-`, plus string (`'...'` or `"..."`), number, boolean, and `null` literals.
@@ -309,6 +309,8 @@ RoxDB is configured via environment variables:
 | `ROXDB_TLS_CERTIFICATE_PATH`       | Path to PEM TLS server certificate file. Required when TLS is enabled.                                  | No\*     | —              |
 | `ROXDB_TLS_CERTIFICATE_CHAIN_PATH` | Path to PEM CA/trust chain file used to verify client certificates. Enables mutual TLS (`REQUIRE`).     | No\*\*   | —              |
 | `ROXDB_OPENTELEMETRY_CONFIG`       | Path to the OpenTelemetry YAML configuration file for exporting RocksDB metrics over OTLP gRPC.         | No       | —              |
+| `ROXDB_QUERY_DEFAULT_LIMIT`        | Default page size applied when a `Query` omits `limit` or sets `limit: 0` (`>= 1`, `<= max`).           | No       | `100`          |
+| `ROXDB_QUERY_MAX_LIMIT`            | Maximum page size cap applied to `Query` requests (`>= 1`, `>= default`).                               | No       | `1000`         |
 
 \* `ROXDB_TLS_PRIVATE_KEY_PATH` and `ROXDB_TLS_CERTIFICATE_PATH` must either both be set (enables TLS) or both be empty (runs plaintext).
 

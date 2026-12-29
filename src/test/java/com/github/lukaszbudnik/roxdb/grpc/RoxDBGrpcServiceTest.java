@@ -1660,4 +1660,64 @@ class RoxDBGrpcServiceTest {
     assertEquals(List.of(messages), errors.stream().map(ItemResponse.Error::getMessage).toList());
     errors.forEach(error -> assertEquals(0, error.getCode()));
   }
+
+  @Test
+  void queryOmittedLimitDelegatesZeroAndNegativeLimitReturnsErrorsKeepingStreamOpen()
+      throws Exception {
+    when(roxDB.query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()))).thenReturn(List.of());
+
+    ItemRequest negativeLimit =
+        ItemRequest.newBuilder()
+            .setCorrelationId("neg-limit")
+            .setQuery(
+                ItemRequest.Query.newBuilder()
+                    .setTable("users")
+                    .setPartitionKey("pk1")
+                    .setLimit(-1))
+            .build();
+    ItemRequest omittedLimit =
+        ItemRequest.newBuilder()
+            .setCorrelationId("zero-limit")
+            .setQuery(ItemRequest.Query.newBuilder().setTable("users").setPartitionKey("pk1"))
+            .build();
+
+    List<ItemResponse> responses = processItems(negativeLimit, omittedLimit);
+    assertEquals(2, responses.size());
+
+    ItemResponse errResp = responses.get(0);
+    assertEquals("neg-limit", errResp.getCorrelationId());
+    assertTrue(errResp.hasErrors());
+    assertEquals(1, errResp.getErrors().getErrorCount());
+    assertEquals(0, errResp.getErrors().getError(0).getCode());
+    assertEquals("Query limit cannot be negative", errResp.getErrors().getError(0).getMessage());
+
+    ItemResponse okResp = responses.get(1);
+    assertEquals("zero-limit", okResp.getCorrelationId());
+    assertTrue(okResp.hasQueryResponse());
+    assertEquals(0, okResp.getQueryResponse().getItemsQueryResult().getItemsCount());
+
+    verify(roxDB, times(1)).query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()));
+    verifyNoMoreInteractions(roxDB);
+  }
+
+  @Test
+  void queryReportsTableKeyAndLimitErrorsInOrder() throws Exception {
+    ItemRequest invalid =
+        ItemRequest.newBuilder()
+            .setCorrelationId("q-multi")
+            .setQuery(
+                ItemRequest.Query.newBuilder()
+                    .setTable("Default")
+                    .setPartitionKey("")
+                    .setLimit(-10))
+            .build();
+
+    assertErrors(
+        processItems(invalid),
+        "q-multi",
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Query limit cannot be negative");
+    verifyNoInteractions(roxDB);
+  }
 }

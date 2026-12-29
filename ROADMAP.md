@@ -74,7 +74,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] Calling `GetItem`, `Query`, or `DeleteItem` on an unknown table returns empty/not-found without creating a column family on disk.
 - [x] Blank or invalid table names return an item-level validation error.
 
-### 1.3 Fix `Query` exclusive start boundary bug & `limit` edge cases ⬜
+### 1.3 Fix `Query` exclusive start boundary bug & `limit` edge cases ✅ (2026-12-29)
 
 **Problem:** In [RoxDBImpl.java](src/main/java/com/github/lukaszbudnik/roxdb/rocksdb/RoxDBImpl.java), `query()` unconditionally calls `iterator.next()` when `startSortKey` has `RangeType.EXCLUSIVE`. If the exact boundary sort key does not exist (e.g. querying `> "b"` when only `"a"` and `"c"` exist), `iterator.seek()` lands on `"c"` and `iterator.next()` silently skips `"c"`. Worse, if `iterator.isValid()` is `false` (seeking past the end of the DB), calling `iterator.next()` invokes undefined behavior in RocksDB JNI. Separately, omitting `limit` in proto3 sends `limit = 0`, which silently returns zero items (`results.size() < 0` is false).
 
@@ -84,9 +84,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Use `StandardCharsets.UTF_8` explicitly for all key/table byte conversions and replace `currentKey.split(...)` with `currentKey.substring(partitionPrefix.length())`.
 
 **Acceptance criteria:**
-- [ ] Unit test: `EXCLUSIVE` start boundary for a non-existent key returns the immediately following item instead of skipping it.
-- [ ] Unit test: `EXCLUSIVE` start boundary greater than all keys in the table returns an empty list safely.
-- [ ] Unit test: `limit == 0` and `limit < 0` behave according to the documented contract.
+- [x] Unit test: `EXCLUSIVE` start boundary for a non-existent key returns the immediately following item instead of skipping it.
+- [x] Unit test: `EXCLUSIVE` start boundary greater than all keys in the table returns an empty list safely.
+- [x] Unit test: `limit == 0` and `limit < 0` behave according to the documented contract.
 
 ### 1.4 Atomic `UpdateItem` & fix native RocksDB JNI leaks ⬜
 

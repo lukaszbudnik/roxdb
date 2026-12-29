@@ -291,4 +291,41 @@ class ConfigurationValidatorTest {
     filePath.toFile().setReadable(false);
     return filePath;
   }
+
+  @Test
+  void testValidateQueryLimits() {
+    ConfigurationValidator validator = new ConfigurationValidator();
+
+    assertDoesNotThrow(() -> validator.validateQueryLimits(100, 1000));
+    assertDoesNotThrow(() -> validator.validateQueryLimits(50, 50));
+
+    assertEquals(
+        "Query default limit must be positive",
+        assertThrows(IllegalArgumentException.class, () -> validator.validateQueryLimits(0, 100))
+            .getMessage());
+    assertEquals(
+        "Query default limit must be positive",
+        assertThrows(IllegalArgumentException.class, () -> validator.validateQueryLimits(-1, 100))
+            .getMessage());
+    assertEquals(
+        "Query max limit must be positive",
+        assertThrows(IllegalArgumentException.class, () -> validator.validateQueryLimits(10, 0))
+            .getMessage());
+    assertEquals(
+        "Query max limit must be positive",
+        assertThrows(IllegalArgumentException.class, () -> validator.validateQueryLimits(10, -5))
+            .getMessage());
+    assertEquals(
+        "Query default limit cannot exceed query max limit",
+        assertThrows(IllegalArgumentException.class, () -> validator.validateQueryLimits(101, 100))
+            .getMessage());
+  }
+
+  @Test
+  void testBackwardCompatibleSixArgConfigConstructor() {
+    RoxDBConfig config = new RoxDBConfig(50051, tempDir.toString(), "", "", "", "");
+    assertEquals(EnvironmentConfigReader.DEFAULT_QUERY_LIMIT, config.queryDefaultLimit());
+    assertEquals(EnvironmentConfigReader.DEFAULT_QUERY_MAX_LIMIT, config.queryMaxLimit());
+    assertDoesNotThrow(() -> new ConfigurationValidator().validateConfiguration(config));
+  }
 }

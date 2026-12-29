@@ -87,4 +87,31 @@ class EnvironmentConfigReaderTest {
     assertEquals("cert.pem", config.tlsCertificatePath());
     assertEquals("ca_cert.pem", config.tlsCertificateChainPath());
   }
+
+  @Test
+  void testQueryLimitDefaultsAndOverrides() {
+    EnvironmentConfigReader configReader = new EnvironmentConfigReader();
+
+    RoxDBConfig defaults = configReader.readConfiguration(Map.of());
+    assertEquals(DEFAULT_QUERY_LIMIT, defaults.queryDefaultLimit());
+    assertEquals(DEFAULT_QUERY_MAX_LIMIT, defaults.queryMaxLimit());
+
+    RoxDBConfig custom =
+        configReader.readConfiguration(
+            Map.of(ENV_QUERY_DEFAULT_LIMIT, "25", ENV_QUERY_MAX_LIMIT, "500"));
+    assertEquals(25, custom.queryDefaultLimit());
+    assertEquals(500, custom.queryMaxLimit());
+
+    RoxDBConfig trimmed =
+        configReader.readConfiguration(
+            Map.of(ENV_QUERY_DEFAULT_LIMIT, " 50 ", ENV_QUERY_MAX_LIMIT, " 250 "));
+    assertEquals(50, trimmed.queryDefaultLimit());
+    assertEquals(250, trimmed.queryMaxLimit());
+
+    RoxDBConfig invalid =
+        configReader.readConfiguration(
+            Map.of(ENV_QUERY_DEFAULT_LIMIT, "abc", ENV_QUERY_MAX_LIMIT, "xyz"));
+    assertEquals(DEFAULT_QUERY_LIMIT, invalid.queryDefaultLimit());
+    assertEquals(DEFAULT_QUERY_MAX_LIMIT, invalid.queryMaxLimit());
+  }
 }

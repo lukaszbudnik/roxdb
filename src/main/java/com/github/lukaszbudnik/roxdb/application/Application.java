@@ -41,7 +41,8 @@ public class Application {
   }
 
   void startApplication() throws RocksDBException, IOException {
-    RoxDB roxDB = new RoxDBImpl(config.dbPath());
+    RoxDB roxDB =
+        new RoxDBImpl(config.dbPath(), config.queryDefaultLimit(), config.queryMaxLimit());
     this.server = new RoxDBServer(config, new RoxDBGrpcService(roxDB));
     MetricExporter metricExporter = null;
     if (!Strings.isNullOrEmpty(config.openTelemetryConfig())) {

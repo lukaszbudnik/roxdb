@@ -13,17 +13,50 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
-        with:
-          java-version: '21'
-          distribution: 'corretto'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Build with Gradle Wrapper
-        run: ./gradlew build
 
       - name: Build the Docker image
         run: docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT --file Dockerfile --tag roxdb:latest .
+
+      - name: Verify JAVA_OPTS, PID 1, and graceful SIGTERM shutdown
+        run: |
+          set -euo pipefail
+          container_name="roxdb-ci-smoke"
+          trap 'docker rm -f "$container_name" >/dev/null 2>&1 || true' EXIT
+
+          docker run -d --name "$container_name" \
+            -e JAVA_OPTS="-Xmx256m -Xlog:gc+init" \
+            -p 50051:50051 \
+            roxdb:latest
+
+          started=false
+          for _ in $(seq 1 30); do
+            if docker logs "$container_name" 2>&1 | grep -q "Server started, listening on port 50051"; then
+              started=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$started" != "true" ]; then
+            docker logs "$container_name" 2>&1 || true
+            echo "Container failed to start in time"
+            exit 1
+          fi
+
+          cmdline="$(docker exec "$container_name" sh -c 'tr "\0" " " < /proc/1/cmdline')"
+          echo "PID 1 cmdline: $cmdline"
+          echo "$cmdline" | grep -q "^java -Xmx256m "
+          docker logs "$container_name" 2>&1 | grep -q "256M"
+
+          start_ts=$(date +%s)
+          docker stop --timeout 10 "$container_name"
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "docker stop elapsed: ${elapsed}s"
+          test "$elapsed" -lt 10
+
+          exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$container_name")"
+          echo "Container exit code: $exit_code"
+          test "$exit_code" -ne 137
+
+          logs="$(docker logs "$container_name" 2>&1)"
+          echo "$logs" | grep -q "Initiating graceful shutdown"
+          echo "$logs" | grep -q "RocksDB instance closed successfully"

@@ -104,7 +104,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] Concurrent transactions updating the same key resolve cleanly without deadlocking.
 - [x] Zero unclosed `Options` / `ReadOptions` / `WriteOptions` allocations remain in `src/main/java`.
 
-### 1.5 Fix Docker graceful shutdown, `JAVA_OPTS`, and local multi-OS builds ⬜
+### 1.5 Fix Docker graceful shutdown, `JAVA_OPTS`, and local multi-OS builds ✅ (2026-12-29)
 
 **Problem:** In [Dockerfile](Dockerfile), `ENV JAVA_OPTS="-Xms512m -Xmx512m"` is defined but never passed to `java` in `ENTRYPOINT ["sh", "-c", "java -jar roxdb.jar"]`. Running `java` as a child of `sh` (without `exec`) also prevents `SIGTERM` from reaching the JVM in Docker/Kubernetes, bypassing [ShutdownManager.java](src/main/java/com/github/lukaszbudnik/roxdb/application/ShutdownManager.java) and risking unclean RocksDB shutdown. Additionally, [build.gradle.kts](build.gradle.kts) selects the `rocksdbjni` classifier from the host OS (`osx`/`win64`/`linux64`), so running `./gradlew build && docker build ...` locally on macOS or Windows packages a non-Linux native library into the Linux container and fails at startup with `UnsatisfiedLinkError`.
 
@@ -114,9 +114,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Update [README.md](README.md) and [.github/workflows/docker-image.yml](.github/workflows/docker-image.yml) / [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml) accordingly.
 
 **Acceptance criteria:**
-- [ ] `docker stop` triggers `ShutdownManager` ("Initiating graceful shutdown" → "RocksDB instance closed successfully") cleanly without waiting for `SIGKILL`.
-- [ ] Passing `-e JAVA_OPTS="-Xmx256m"` takes effect in the running JVM.
-- [ ] Local `docker build` + `docker run` works on macOS (Apple Silicon), Linux, and Windows.
+- [x] `docker stop` triggers `ShutdownManager` ("Initiating graceful shutdown" → "RocksDB instance closed successfully") cleanly without waiting for `SIGKILL`.
+- [x] Passing `-e JAVA_OPTS="-Xmx256m"` takes effect in the running JVM.
+- [x] Local `docker build` + `docker run` works on macOS (Apple Silicon), Linux, and Windows.
 
 ### 1.6 gRPC stream error isolation, health check compliance & OTel lifecycle ⬜
 

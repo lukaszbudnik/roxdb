@@ -47,7 +47,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Several edge cases in the current implementation (container `SIGTERM` handling, gRPC stream error isolation, health check compliance, and OTel shutdown lifecycle) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
+- **Known bugs tracked openly:** Remaining edge cases in the current implementation (gRPC stream error isolation, health check compliance, and OTel shutdown lifecycle) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1, item 1.6) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -391,14 +391,14 @@ ROXDB_PORT=50052 ROXDB_DB_PATH=/data/roxdb java -jar build/libs/roxdb-1.0-SNAPSH
 
 ### Building the Docker Image Locally
 
-The [Dockerfile](Dockerfile) packages the shadow JAR built in `build/libs/roxdb-1.0-SNAPSHOT-all.jar`:
+The multi-stage [Dockerfile](Dockerfile) compiles the Linux shadow JAR (`-ProcksdbClassifier=linux64`, which bundles both `x86_64` and `aarch64` Linux native libraries) inside the builder stage and copies it into the BellSoft Liberica OpenJRE 21 runtime image. It works standalone on macOS (Apple Silicon and Intel), Linux, and Windows — no host `./gradlew build` is required, and host-OS `build/` artifacts are ignored via `.dockerignore`:
 
 ```bash
 docker build --build-arg ROXDB_VERSION=1.0-SNAPSHOT -t roxdb .
-docker run -d -p 50051:50051 roxdb
+docker run -d --name roxdb -e JAVA_OPTS="-Xmx256m" -p 50051:50051 roxdb
 ```
 
-**Platform caveat:** [build.gradle.kts](build.gradle.kts) currently selects the `rocksdbjni` native classifier based on the host OS (`linux64`, `osx`, or `win64`). Running `./gradlew build && docker build` on **Linux** works out of the box, while on **macOS or Windows** it currently bundles non-Linux native libraries into the Linux container (tracked in [ROADMAP.md](ROADMAP.md), item 1.5). On macOS/Windows, pull the prebuilt multi-arch image (`ghcr.io/lukaszbudnik/roxdb:edge`) instead.
+The entrypoint runs `exec java $JAVA_OPTS -jar roxdb.jar`, so Java runs as PID 1, honors `JAVA_OPTS`, and handles `docker stop` (`SIGTERM`) via `ShutdownManager` for clean RocksDB shutdown.
 
 ## 🗺️ Roadmap
 

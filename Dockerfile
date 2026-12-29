@@ -1,8 +1,20 @@
-# Use BellSoft Liberica OpenJRE 21 (Debian) as the base image
-FROM ghcr.io/bell-sw/liberica-openjre-debian:21
+# Stage 1: Build the Linux shadow JAR natively on the build host architecture
+FROM --platform=$BUILDPLATFORM ghcr.io/bell-sw/liberica-openjdk-debian:21 AS builder
 
-# Define build argument for JAR version
 ARG ROXDB_VERSION=1.0-SNAPSHOT
+
+WORKDIR /build
+
+COPY gradlew settings.gradle.kts build.gradle.kts ./
+COPY gradle ./gradle
+RUN sed -i 's/\r$//' gradlew && chmod +x gradlew && ./gradlew --version --no-daemon
+
+COPY src ./src
+RUN ./gradlew shadowJar --no-daemon -ProcksdbClassifier=linux64 -Pversion=${ROXDB_VERSION} && \
+    cp "build/libs/roxdb-${ROXDB_VERSION}-all.jar" /build/roxdb.jar
+
+# Stage 2: Minimal BellSoft Liberica OpenJRE 21 (Debian) runtime image
+FROM ghcr.io/bell-sw/liberica-openjre-debian:21
 
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
@@ -11,14 +23,11 @@ RUN apt-get update && \
 # Set working directory
 WORKDIR /app
 
-# Add a non-root user for security
-RUN useradd -r -s /bin/false appuser
+# Add a non-root user for security and set directory ownership before copying the JAR
+RUN useradd -r -s /bin/false appuser && chown -R appuser:appuser /app
 
-# Copy the JAR file
-COPY build/libs/roxdb-${ROXDB_VERSION}-all.jar roxdb.jar
-
-# Set ownership of the application files
-RUN chown -R appuser:appuser /app
+# Copy the built Linux shadow JAR
+COPY --from=builder --chown=appuser:appuser /build/roxdb.jar roxdb.jar
 
 # Set environment variables
 ENV ROXDB_DB_PATH=/tmp/rocksdb
@@ -30,5 +39,5 @@ EXPOSE 50051
 # Switch to non-root user
 USER appuser
 
-# Start the application
-ENTRYPOINT ["sh", "-c", "java -jar roxdb.jar"]
+# Exec Java directly as PID 1 so SIGTERM reaches ShutdownManager and JAVA_OPTS are applied
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar roxdb.jar"]

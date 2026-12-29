@@ -15,6 +15,7 @@ public class RoxDBImpl implements RoxDB {
   public static final char PARTITION_SORT_KEY_SEPARATOR = '\u001F';
   public static final int DEFAULT_QUERY_LIMIT = 100;
   public static final int DEFAULT_MAX_QUERY_LIMIT = 1000;
+  private static final long TRANSACTION_LOCK_TIMEOUT_MS = 5000L;
   private static final Logger logger = LoggerFactory.getLogger(RoxDBImpl.class);
 
   static {
@@ -29,6 +30,7 @@ public class RoxDBImpl implements RoxDB {
   private final DBOptions dbOptions;
   private final TransactionDBOptions transactionDbOptions;
   private final WriteOptions transactionWriteOptions;
+  private final TransactionOptions transactionOptions;
   // guards column family creation and close(); the database owns and closes its handles
   private final Object columnFamilyLock = new Object();
   private final Statistics statistics;
@@ -55,23 +57,26 @@ public class RoxDBImpl implements RoxDB {
     this.dbPath = dbPath;
     this.defaultQueryLimit = defaultQueryLimit;
     this.maxQueryLimit = maxQueryLimit;
-
-    // Initialize column families
     this.columnFamilies = new ConcurrentHashMap<>();
 
-    this.statistics = new Statistics();
-    // Create DB options
-    this.dbOptions =
-        new DBOptions()
-            .setCreateIfMissing(true)
-            .setCreateMissingColumnFamilies(true)
-            .setStatistics(statistics);
-
-    this.transactionDbOptions = new TransactionDBOptions();
-    this.transactionWriteOptions = new WriteOptions();
-
+    Statistics stats = null;
+    DBOptions openedDbOptions = null;
+    TransactionDBOptions openedTxDbOptions = null;
+    WriteOptions openedTxWriteOptions = null;
+    TransactionOptions openedTxOptions = null;
     TransactionDB openedDb = null;
     try {
+      stats = new Statistics();
+      openedDbOptions =
+          new DBOptions()
+              .setCreateIfMissing(true)
+              .setCreateMissingColumnFamilies(true)
+              .setStatistics(stats);
+      openedTxDbOptions =
+          new TransactionDBOptions().setTransactionLockTimeout(TRANSACTION_LOCK_TIMEOUT_MS);
+      openedTxWriteOptions = new WriteOptions();
+      openedTxOptions = new TransactionOptions().setDeadlockDetect(true);
+
       // Get list of existing column families
       List<byte[]> existingCFs;
       try (Options listOptions = new Options()) {
@@ -96,7 +101,7 @@ public class RoxDBImpl implements RoxDB {
         List<ColumnFamilyHandle> openedHandles = new ArrayList<>();
         openedDb =
             TransactionDB.open(
-                dbOptions, transactionDbOptions, dbPath, columnFamilyDescriptors, openedHandles);
+                openedDbOptions, openedTxDbOptions, dbPath, columnFamilyDescriptors, openedHandles);
 
         // Map column family handles
         for (int i = 0; i < openedHandles.size(); i++) {
@@ -105,19 +110,44 @@ public class RoxDBImpl implements RoxDB {
           columnFamilies.put(cfName, openedHandles.get(i));
         }
       }
-    } catch (RocksDBException | RuntimeException e) {
-      if (openedDb != null) {
-        openedDb.close();
-      }
-      transactionWriteOptions.close();
-      transactionDbOptions.close();
-      dbOptions.close();
-      statistics.close();
-      throw e;
+    } catch (Throwable t) {
+      closeQuietly(openedDb, t);
+      closeQuietly(openedTxOptions, t);
+      closeQuietly(openedTxWriteOptions, t);
+      closeQuietly(openedTxDbOptions, t);
+      closeQuietly(openedDbOptions, t);
+      closeQuietly(stats, t);
+      throw t;
     }
+
+    this.statistics = stats;
+    this.dbOptions = openedDbOptions;
+    this.transactionDbOptions = openedTxDbOptions;
+    this.transactionWriteOptions = openedTxWriteOptions;
+    this.transactionOptions = openedTxOptions;
     this.db = openedDb;
 
     logger.info("RocksDB instance initialized");
+  }
+
+  private static void closeQuietly(AbstractImmutableNativeReference resource, Throwable primary) {
+    if (resource == null) {
+      return;
+    }
+    try {
+      resource.close();
+    } catch (Throwable closeEx) {
+      if (primary != null) {
+        primary.addSuppressed(closeEx);
+      } else {
+        throw closeEx;
+      }
+    }
+  }
+
+  List<AbstractImmutableNativeReference> nativeResourcesForTest() {
+    return List.of(
+        dbOptions, transactionDbOptions, transactionWriteOptions, transactionOptions, statistics);
   }
 
   @Override
@@ -191,22 +221,7 @@ public class RoxDBImpl implements RoxDB {
   //  UpdateItem operation
   @Override
   public void updateItem(String tableName, Item item) throws RocksDBException {
-    Item existingItem = getItem(tableName, item.key());
-
-    if (existingItem == null) {
-      // If item doesn't exist, perform a put operation
-      putItem(tableName, item);
-      return;
-    }
-
-    // Merge existing and new attributes
-    Map<String, Object> mergedAttributes = new HashMap<>(existingItem.attributes());
-    mergedAttributes.putAll(item.attributes());
-
-    // Create new item with merged attributes
-    Item updatedItem = new Item(item.key(), mergedAttributes);
-
-    putItem(tableName, updatedItem);
+    executeTransaction(txCtx -> txCtx.update(tableName, item));
   }
 
   @Override
@@ -366,7 +381,8 @@ public class RoxDBImpl implements RoxDB {
   public void executeTransaction(TransactionOperations transactionOperations)
       throws RocksDBException {
     ensureOpen();
-    try (Transaction transaction = db.beginTransaction(transactionWriteOptions)) {
+    try (Transaction transaction =
+        db.beginTransaction(transactionWriteOptions, transactionOptions)) {
       try {
         logger.debug("Executing transaction: {}", transaction.getID());
         transactionOperations.doInTransaction(new TransactionContext(this, transaction));
@@ -404,14 +420,31 @@ public class RoxDBImpl implements RoxDB {
       logger.info("Closing RocksDB instance");
       closed = true;
       columnFamilies.clear();
-      try {
-        // Closing the database also closes every column family handle it owns
-        db.close();
-      } finally {
-        transactionWriteOptions.close();
-        transactionDbOptions.close();
-        dbOptions.close();
-        statistics.close();
+      Throwable failure = null;
+      // Closing the database also closes every column family handle it owns
+      for (AbstractImmutableNativeReference resource :
+          List.of(
+              db,
+              transactionOptions,
+              transactionWriteOptions,
+              transactionDbOptions,
+              dbOptions,
+              statistics)) {
+        try {
+          resource.close();
+        } catch (Throwable closeEx) {
+          if (failure == null) {
+            failure = closeEx;
+          } else {
+            failure.addSuppressed(closeEx);
+          }
+        }
+      }
+      if (failure instanceof RuntimeException runtimeException) {
+        throw runtimeException;
+      }
+      if (failure instanceof Error error) {
+        throw error;
       }
     }
     logger.info("RocksDB instance closed successfully");

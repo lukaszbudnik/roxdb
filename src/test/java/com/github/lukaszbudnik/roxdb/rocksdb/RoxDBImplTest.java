@@ -20,10 +20,12 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.rocksdb.AbstractImmutableNativeReference;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
+import org.rocksdb.Status;
 
 class RoxDBImplTest {
 
@@ -952,15 +954,180 @@ class RoxDBImplTest {
   }
 
   @Test
+  void concurrentUpdateItemPreservesAllDistinctAttributes() throws Exception {
+    int threads = 16;
+    Key sameKey = new Key("shared", "profile");
+
+    // 1. Concurrent first updates on a brand-new table and key
+    List<Callable<Void>> newTableTasks = new ArrayList<>();
+    for (int t = 0; t < threads; t++) {
+      final int id = t;
+      newTableTasks.add(() -> {
+        roxdb.updateItem("profiles", new Item(sameKey, singleAttribute("attr_" + id, "val_" + id)));
+        return null;
+      });
+    }
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      runTogether(executor, newTableTasks);
+    }
+
+    Map<String, Object> newTableAttrs = roxdb.getItem("profiles", sameKey).attributes();
+    Assertions.assertEquals(threads, newTableAttrs.size());
+    for (int t = 0; t < threads; t++) {
+      Assertions.assertEquals("val_" + t, newTableAttrs.get("attr_" + t));
+    }
+
+    // 2. Concurrent updates on an existing item across 25 rounds (8 threads x 25 = 200 updates)
+    int roundThreads = 8;
+    int rounds = 25;
+    Key existingKey = new Key("shared", "existing");
+    roxdb.putItem("profiles", new Item(existingKey, singleAttribute("seed", "initial")));
+    try (ExecutorService executor = Executors.newFixedThreadPool(roundThreads)) {
+      for (int r = 0; r < rounds; r++) {
+        final int round = r;
+        List<Callable<Void>> tasks = new ArrayList<>();
+        for (int t = 0; t < roundThreads; t++) {
+          final int id = t;
+          tasks.add(() -> {
+            roxdb.updateItem(
+                "profiles", new Item(existingKey, singleAttribute("r" + round + "_t" + id, id)));
+            return null;
+          });
+        }
+        runTogether(executor, tasks);
+      }
+    }
+
+    Map<String, Object> existingAttrs = roxdb.getItem("profiles", existingKey).attributes();
+    Assertions.assertEquals(1 + roundThreads * rounds, existingAttrs.size());
+    Assertions.assertEquals("initial", existingAttrs.get("seed"));
+    for (int r = 0; r < rounds; r++) {
+      for (int t = 0; t < roundThreads; t++) {
+        Assertions.assertEquals(t, existingAttrs.get("r" + r + "_t" + t));
+      }
+    }
+  }
+
+  @Test
+  void concurrentTransactionsUpdatingSameKeyResolveCleanlyWithoutDeadlock() throws Exception {
+    int threads = 16;
+    String table = "counters";
+    Key mergeKey = new Key("shared", "merge");
+    Key counterKey = new Key("shared", "counter");
+    roxdb.putItem(table, new Item(counterKey, singleAttribute("count", 0)));
+
+    // 1. Concurrent transactional updates merging distinct attributes on the same key
+    List<Callable<Void>> mergeTasks = new ArrayList<>();
+    for (int t = 0; t < threads; t++) {
+      final int id = t;
+      mergeTasks.add(() -> {
+        roxdb.executeTransaction(
+            txCtx -> txCtx.update(table, new Item(mergeKey, singleAttribute("tx_" + id, id))));
+        return null;
+      });
+    }
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      runTogether(executor, mergeTasks);
+    }
+
+    Map<String, Object> merged = roxdb.getItem(table, mergeKey).attributes();
+    Assertions.assertEquals(threads, merged.size());
+    for (int t = 0; t < threads; t++) {
+      Assertions.assertEquals(t, merged.get("tx_" + t));
+    }
+
+    // 2. Concurrent read-modify-write via getForUpdate() (exclusive lock, zero lock upgrades)
+    List<Callable<Void>> incrementTasks = new ArrayList<>();
+    for (int t = 0; t < threads; t++) {
+      incrementTasks.add(() -> {
+        roxdb.executeTransaction(txCtx -> {
+          Item current = txCtx.getForUpdate(table, counterKey);
+          int next = ((Number) current.attributes().get("count")).intValue() + 1;
+          txCtx.put(table, new Item(counterKey, singleAttribute("count", next)));
+        });
+        return null;
+      });
+    }
+    try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+      runTogether(executor, incrementTasks);
+    }
+
+    Assertions.assertEquals(threads, roxdb.getItem(table, counterKey).attributes().get("count"));
+  }
+
+  @Test
+  void oppositeLockOrderTransactionsTriggerFastDeadlockDetection() throws Exception {
+    String table = "locks";
+    Key keyA = new Key("pk", "A");
+    Key keyB = new Key("pk", "B");
+    roxdb.putItem(table, new Item(keyA, singleAttribute("v", 1)));
+    roxdb.putItem(table, new Item(keyB, singleAttribute("v", 1)));
+
+    CyclicBarrier bothHoldFirst = new CyclicBarrier(2);
+    try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+      Future<Status.Code> tx1 =
+          executor.submit(() -> {
+            try {
+              roxdb.executeTransaction(txCtx -> {
+                txCtx.getForUpdate(table, keyA);
+                awaitBarrier(bothHoldFirst);
+                txCtx.getForUpdate(table, keyB);
+              });
+              return Status.Code.Ok;
+            } catch (RocksDBException e) {
+              return e.getStatus().getCode();
+            }
+          });
+      Future<Status.Code> tx2 =
+          executor.submit(() -> {
+            try {
+              roxdb.executeTransaction(txCtx -> {
+                txCtx.getForUpdate(table, keyB);
+                awaitBarrier(bothHoldFirst);
+                txCtx.getForUpdate(table, keyA);
+              });
+              return Status.Code.Ok;
+            } catch (RocksDBException e) {
+              return e.getStatus().getCode();
+            }
+          });
+
+      Status.Code code1 = tx1.get(5, TimeUnit.SECONDS);
+      Status.Code code2 = tx2.get(5, TimeUnit.SECONDS);
+      List<Status.Code> results = List.of(code1, code2);
+      Assertions.assertTrue(
+          results.contains(Status.Code.Ok), () -> "Expected one winner, got " + results);
+      Assertions.assertTrue(
+          results.contains(Status.Code.Busy) || results.contains(Status.Code.TimedOut),
+          () -> "Expected one aborted deadlock, got " + results);
+    }
+  }
+
+  private static void awaitBarrier(CyclicBarrier barrier) {
+    try {
+      barrier.await(5, TimeUnit.SECONDS);
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  @Test
   void closeReleasesOpenedAndCreatedHandles() throws RocksDBException {
     ColumnFamilyHandle defaultHandle = roxdb.getColumnFamily("default").orElseThrow();
     ColumnFamilyHandle ordersHandle = roxdb.getOrCreateColumnFamily("orders");
+    List<AbstractImmutableNativeReference> nativeResources = roxdb.nativeResourcesForTest();
+    for (AbstractImmutableNativeReference resource : nativeResources) {
+      Assertions.assertTrue(resource.isOwningHandle(), () -> resource + " should be open");
+    }
 
     roxdb.close();
     roxdb.close();
 
     Assertions.assertFalse(defaultHandle.isOwningHandle());
     Assertions.assertFalse(ordersHandle.isOwningHandle());
+    for (AbstractImmutableNativeReference resource : nativeResources) {
+      Assertions.assertFalse(resource.isOwningHandle(), () -> resource + " should be closed");
+    }
     Assertions.assertThrows(IllegalStateException.class, () -> roxdb.getColumnFamily("orders"));
     Assertions.assertThrows(
         IllegalStateException.class, () -> roxdb.getOrCreateColumnFamily("orders"));

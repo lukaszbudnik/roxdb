@@ -92,11 +92,21 @@ public class TransactionContext {
     deleteRaw(cfHandle, keyBytes);
   }
 
-  // get operation
+  // get operation (shared lock for read-only transactions)
   public Item get(String tableName, Key key) throws RocksDBException {
+    return get(tableName, key, false);
+  }
+
+  // get operation with explicit lock mode (pass exclusive = true before updating the item)
+  public Item get(String tableName, Key key, boolean exclusive) throws RocksDBException {
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(key);
-    return readRaw(cfHandle, keyBytes, key, false);
+    return readRaw(cfHandle, keyBytes, key, exclusive);
+  }
+
+  // exclusive read for read-modify-write transactions, avoiding shared-to-exclusive lock upgrades
+  public Item getForUpdate(String tableName, Key key) throws RocksDBException {
+    return get(tableName, key, true);
   }
 
   private void putRaw(ColumnFamilyHandle cfHandle, byte[] keyBytes, Item item)

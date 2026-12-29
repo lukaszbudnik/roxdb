@@ -110,6 +110,35 @@ class TransactionContextTest {
     assertReadOptionsOwnedDuringCallAndClosedAfter();
   }
 
+  @Test
+  void getExclusiveAndGetForUpdateAcquireExclusiveLockAndCloseOptions() throws RocksDBException {
+    stubGetForUpdate(true, null);
+
+    assertNull(context.get(TABLE, KEY, true));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+
+    assertNull(context.getForUpdate(TABLE, KEY));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+
+    verify(transaction, times(2))
+        .getForUpdate(any(ReadOptions.class), eq(columnFamily), any(byte[].class), eq(true));
+  }
+
+  @Test
+  void getForUpdateFailureClosesOptions() throws RocksDBException {
+    when(transaction.getForUpdate(
+            any(ReadOptions.class), eq(columnFamily), any(byte[].class), eq(true)))
+        .thenAnswer(invocation -> {
+          recordReadOptions(invocation.getArgument(0));
+          throw new RocksDBException("exclusive read failed");
+        });
+
+    RocksDBException thrown =
+        assertThrows(RocksDBException.class, () -> context.getForUpdate(TABLE, KEY));
+    assertEquals("exclusive read failed", thrown.getMessage());
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+  }
+
   private void stubGetForUpdate(boolean exclusive, byte[] value) throws RocksDBException {
     when(transaction.getForUpdate(
             any(ReadOptions.class), eq(columnFamily), any(byte[].class), eq(exclusive)))

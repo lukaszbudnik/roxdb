@@ -88,7 +88,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] Unit test: `EXCLUSIVE` start boundary greater than all keys in the table returns an empty list safely.
 - [x] Unit test: `limit == 0` and `limit < 0` behave according to the documented contract.
 
-### 1.4 Atomic `UpdateItem` & fix native RocksDB JNI leaks ⬜
+### 1.4 Atomic `UpdateItem` & fix native RocksDB JNI leaks ✅ (2026-12-29)
 
 **Problem:** Two storage-engine defects:
 - **Lost updates:** `RoxDBImpl.updateItem()` performs a non-transactional `getItem()` → Java map merge → `putItem()`. Two concurrent `UpdateItem` calls modifying different attributes of the same key silently overwrite each other.
@@ -100,9 +100,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Wrap all `Options`, `ReadOptions`, and `WriteOptions` in `try`-with-resources (or reuse shared instances closed in `RoxDBImpl.close()`).
 
 **Acceptance criteria:**
-- [ ] Concurrency test: N threads updating distinct attributes on the same key concurrently preserve all N attributes with zero lost updates.
-- [ ] Concurrent transactions updating the same key resolve cleanly without deadlocking.
-- [ ] Zero unclosed `Options` / `ReadOptions` / `WriteOptions` allocations remain in `src/main/java`.
+- [x] Concurrency test: N threads updating distinct attributes on the same key concurrently preserve all N attributes with zero lost updates.
+- [x] Concurrent transactions updating the same key resolve cleanly without deadlocking.
+- [x] Zero unclosed `Options` / `ReadOptions` / `WriteOptions` allocations remain in `src/main/java`.
 
 ### 1.5 Fix Docker graceful shutdown, `JAVA_OPTS`, and local multi-OS builds ⬜
 

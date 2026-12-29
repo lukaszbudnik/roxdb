@@ -1617,7 +1617,7 @@ class RoxDBGrpcServiceTest {
         "multi-tx-err",
         TABLE_RESERVED_MESSAGE,
         "Partition key cannot be blank",
-        "Invalid condition expression: missing operand for operator '+'",
+        "Invalid condition expression: unexpected ')'",
         "Condition expression cannot be empty");
     verifyNoInteractions(roxDB);
 

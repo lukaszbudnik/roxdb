@@ -3,6 +3,7 @@ package com.github.lukaszbudnik.roxdb.rocksdb;
 import com.github.lukaszbudnik.roxdb.condition.Condition;
 import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator.CompiledExpression;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
@@ -33,11 +34,15 @@ public class TransactionContext {
       put(tableName, item);
       return;
     }
-    ConditionExpressionEvaluator.requireValid(condition);
+    put(tableName, item, condition, ConditionExpressionEvaluator.compile(condition));
+  }
+
+  void put(String tableName, Item item, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(item.key());
-    Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
-    checkCondition(tableName, item.key(), condition, existingItem);
+    Item existingItem = readForCondition(cfHandle, keyBytes, item.key(), compiled);
+    checkCondition(tableName, item.key(), condition, compiled, existingItem);
     putRaw(cfHandle, keyBytes, item);
   }
 
@@ -46,16 +51,20 @@ public class TransactionContext {
   }
 
   public void update(String tableName, Item item, Condition condition) throws RocksDBException {
-    if (condition != null) {
-      ConditionExpressionEvaluator.requireValid(condition);
-    }
+    CompiledExpression compiled =
+        condition == null ? null : ConditionExpressionEvaluator.compile(condition);
+    update(tableName, item, condition, compiled);
+  }
+
+  void update(String tableName, Item item, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
     // exclusive read: concurrent updates of the same item wait for each other instead of
     // upgrading shared locks, which can time out on the write
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(item.key());
     Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
     if (condition != null) {
-      checkCondition(tableName, item.key(), condition, existingItem);
+      checkCondition(tableName, item.key(), condition, compiled, existingItem);
     }
     mergeAndPut(cfHandle, keyBytes, item, existingItem);
   }
@@ -71,11 +80,15 @@ public class TransactionContext {
       delete(tableName, key);
       return;
     }
-    ConditionExpressionEvaluator.requireValid(condition);
+    delete(tableName, key, condition, ConditionExpressionEvaluator.compile(condition));
+  }
+
+  void delete(String tableName, Key key, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
     byte[] keyBytes = SerDeUtils.serializeKey(key);
-    Item existingItem = readRaw(cfHandle, keyBytes, key, true);
-    checkCondition(tableName, key, condition, existingItem);
+    Item existingItem = readForCondition(cfHandle, keyBytes, key, compiled);
+    checkCondition(tableName, key, condition, compiled, existingItem);
     deleteRaw(cfHandle, keyBytes);
   }
 
@@ -127,6 +140,20 @@ public class TransactionContext {
     putRaw(cfHandle, keyBytes, updatedItem);
   }
 
+  private Item readForCondition(
+      ColumnFamilyHandle cfHandle, byte[] keyBytes, Key key, CompiledExpression compiled)
+      throws RocksDBException {
+    if (compiled.needsItemAttributes()) {
+      return readRaw(cfHandle, keyBytes, key, true);
+    }
+    // Existence-only conditions (e.g. item_exists / item_not_exists) skip Kryo deserialization
+    byte[] value;
+    try (ReadOptions readOptions = new ReadOptions()) {
+      value = transaction.getForUpdate(readOptions, cfHandle, keyBytes, true);
+    }
+    return value == null ? null : new Item(key, Map.of());
+  }
+
   private Item readRaw(ColumnFamilyHandle cfHandle, byte[] keyBytes, Key key, boolean exclusive)
       throws RocksDBException {
     byte[] value;
@@ -157,8 +184,12 @@ public class TransactionContext {
   }
 
   private static void checkCondition(
-      String tableName, Key key, Condition condition, Item existingItem) {
-    if (!ConditionExpressionEvaluator.evaluate(condition, existingItem)) {
+      String tableName,
+      Key key,
+      Condition condition,
+      CompiledExpression compiled,
+      Item existingItem) {
+    if (!compiled.evaluate(condition.parameters(), existingItem)) {
       throw new ConditionCheckFailedException(tableName, key, condition.expression());
     }
   }

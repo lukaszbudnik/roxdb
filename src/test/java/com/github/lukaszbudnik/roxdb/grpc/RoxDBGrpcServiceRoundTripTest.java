@@ -464,9 +464,25 @@ class RoxDBGrpcServiceRoundTripTest {
                             .setTable("docs")
                             .setKey(key)
                             .setConditionExpression("attribute_exists(!)"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("malformed-unparenthesized-not")
+                    .setPutItem(
+                        ItemRequest.PutItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                            .setConditionExpression("status == 'OPEN' AND flag == NOT otherFlag"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("malformed-adjacent-operands")
+                    .setPutItem(
+                        ItemRequest.PutItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                            .setConditionExpression("contains(arr 'x')"))
                     .build()));
 
-    assertEquals(11, followUp.size());
+    assertEquals(13, followUp.size());
     assertTrue(followUp.get(0).getGetItemResponse().hasItemNotFound());
     assertEquals(0, followUp.get(1).getErrors().getError(0).getCode());
     assertEquals(0, followUp.get(2).getErrors().getError(0).getCode());
@@ -480,6 +496,8 @@ class RoxDBGrpcServiceRoundTripTest {
     assertEquals(0, followUp.get(8).getErrors().getError(0).getCode());
     assertEquals(0, followUp.get(9).getErrors().getError(0).getCode());
     assertEquals(0, followUp.get(10).getErrors().getError(0).getCode());
+    assertEquals(0, followUp.get(11).getErrors().getError(0).getCode());
+    assertEquals(0, followUp.get(12).getErrors().getError(0).getCode());
     assertEquals(List.of("default", "docs"), columnFamilyNames());
   }
 

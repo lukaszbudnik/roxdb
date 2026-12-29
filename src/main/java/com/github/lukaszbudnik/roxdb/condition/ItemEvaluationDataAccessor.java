@@ -32,6 +32,10 @@ final class ItemEvaluationDataAccessor {
     return rawAttributes;
   }
 
+  Map<String, Object> rawParams() {
+    return rawParams;
+  }
+
   EvaluationValue getData(String variable) {
     // Always reserve `params` for condition_params so stored item attributes cannot shadow it.
     if (PARAMS_VARIABLE.equals(variable)) {

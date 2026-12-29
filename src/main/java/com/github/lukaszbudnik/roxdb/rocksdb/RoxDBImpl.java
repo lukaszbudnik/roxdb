@@ -3,6 +3,7 @@ package com.github.lukaszbudnik.roxdb.rocksdb;
 import com.github.lukaszbudnik.roxdb.condition.Condition;
 import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator.CompiledExpression;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,6 +24,7 @@ public class RoxDBImpl implements RoxDB {
   private final Map<String, ColumnFamilyHandle> columnFamilies;
   private final DBOptions dbOptions;
   private final TransactionDBOptions transactionDbOptions;
+  private final WriteOptions transactionWriteOptions;
   // guards column family creation and close(); the database owns and closes its handles
   private final Object columnFamilyLock = new Object();
   private final Statistics statistics;
@@ -45,6 +47,7 @@ public class RoxDBImpl implements RoxDB {
             .setStatistics(statistics);
 
     this.transactionDbOptions = new TransactionDBOptions();
+    this.transactionWriteOptions = new WriteOptions();
 
     TransactionDB openedDb = null;
     try {
@@ -84,6 +87,7 @@ public class RoxDBImpl implements RoxDB {
       if (openedDb != null) {
         openedDb.close();
       }
+      transactionWriteOptions.close();
       transactionDbOptions.close();
       dbOptions.close();
       statistics.close();
@@ -158,8 +162,8 @@ public class RoxDBImpl implements RoxDB {
       putItem(tableName, item);
       return;
     }
-    ConditionExpressionEvaluator.requireValid(condition);
-    executeTransaction(txCtx -> txCtx.put(tableName, item, condition));
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
+    executeTransaction(txCtx -> txCtx.put(tableName, item, condition, compiled));
   }
 
   //  UpdateItem operation
@@ -189,8 +193,8 @@ public class RoxDBImpl implements RoxDB {
       updateItem(tableName, item);
       return;
     }
-    ConditionExpressionEvaluator.requireValid(condition);
-    executeTransaction(txCtx -> txCtx.update(tableName, item, condition));
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
+    executeTransaction(txCtx -> txCtx.update(tableName, item, condition, compiled));
   }
 
   // GetItem operation
@@ -328,24 +332,23 @@ public class RoxDBImpl implements RoxDB {
       deleteItem(tableName, key);
       return;
     }
-    ConditionExpressionEvaluator.requireValid(condition);
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
     Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
     if (columnFamily.isEmpty()) {
-      if (!ConditionExpressionEvaluator.evaluate(condition, null)) {
+      if (!compiled.evaluate(condition.parameters(), null)) {
         throw new ConditionCheckFailedException(tableName, key, condition.expression());
       }
       logger.debug("Table not found, conditional delete is a no-op: {}", tableName);
       return;
     }
-    executeTransaction(txCtx -> txCtx.delete(tableName, key, condition));
+    executeTransaction(txCtx -> txCtx.delete(tableName, key, condition, compiled));
   }
 
   @Override
   public void executeTransaction(TransactionOperations transactionOperations)
       throws RocksDBException {
     ensureOpen();
-    try (WriteOptions writeOptions = new WriteOptions();
-        Transaction transaction = db.beginTransaction(writeOptions)) {
+    try (Transaction transaction = db.beginTransaction(transactionWriteOptions)) {
       try {
         logger.debug("Executing transaction: {}", transaction.getID());
         transactionOperations.doInTransaction(new TransactionContext(this, transaction));
@@ -387,6 +390,7 @@ public class RoxDBImpl implements RoxDB {
         // Closing the database also closes every column family handle it owns
         db.close();
       } finally {
+        transactionWriteOptions.close();
         transactionDbOptions.close();
         dbOptions.close();
         statistics.close();

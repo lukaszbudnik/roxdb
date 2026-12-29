@@ -386,33 +386,34 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
         switch (transactWriteItem.getOperationCase()) {
           case PUT -> {
             var put = transactWriteItem.getPut();
+            var modelItem = ProtoUtils.protoToModel(put.getItem());
             Optional<Condition> condition = ProtoUtils.protoToCondition(put);
             if (condition.isPresent()) {
-              txCtx.put(put.getTable(), ProtoUtils.protoToModel(put.getItem()), condition.get());
+              txCtx.put(put.getTable(), modelItem, condition.get());
             } else {
-              txCtx.put(put.getTable(), ProtoUtils.protoToModel(put.getItem()));
+              txCtx.put(put.getTable(), modelItem);
             }
             modifiedKeys.add(put.getItem().getKey());
           }
           case UPDATE -> {
             var update = transactWriteItem.getUpdate();
+            var modelItem = ProtoUtils.protoToModel(update.getItem());
             Optional<Condition> condition = ProtoUtils.protoToCondition(update);
             if (condition.isPresent()) {
-              txCtx.update(
-                  update.getTable(), ProtoUtils.protoToModel(update.getItem()), condition.get());
+              txCtx.update(update.getTable(), modelItem, condition.get());
             } else {
-              txCtx.update(update.getTable(), ProtoUtils.protoToModel(update.getItem()));
+              txCtx.update(update.getTable(), modelItem);
             }
             modifiedKeys.add(update.getItem().getKey());
           }
           case DELETE -> {
             var delete = transactWriteItem.getDelete();
+            var modelKey = ProtoUtils.protoToModel(delete.getKey());
             Optional<Condition> condition = ProtoUtils.protoToCondition(delete);
             if (condition.isPresent()) {
-              txCtx.delete(
-                  delete.getTable(), ProtoUtils.protoToModel(delete.getKey()), condition.get());
+              txCtx.delete(delete.getTable(), modelKey, condition.get());
             } else {
-              txCtx.delete(delete.getTable(), ProtoUtils.protoToModel(delete.getKey()));
+              txCtx.delete(delete.getTable(), modelKey);
             }
             modifiedKeys.add(delete.getKey());
           }

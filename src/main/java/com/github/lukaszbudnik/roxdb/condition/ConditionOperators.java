@@ -27,7 +27,7 @@ import java.util.function.IntPredicate;
 /** Deterministic, type-safe operator dictionary for condition expressions. */
 final class ConditionOperators {
   // Between AND (4) and equality (7) so `NOT status = 'LOCKED'` parses as `NOT (status = 'LOCKED')`
-  private static final int OPERATOR_PRECEDENCE_NOT_KEYWORD = 5;
+  static final int OPERATOR_PRECEDENCE_NOT_KEYWORD = 5;
 
   @FunctionalInterface
   interface DecimalBiOp {
@@ -140,8 +140,7 @@ final class ConditionOperators {
     }
   }
 
-  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
-  private static final class UnaryNotOperator extends AbstractOperator {
+  private abstract static class AbstractNotOperator extends AbstractOperator {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token operatorToken, EvaluationValue... operands) {
@@ -149,14 +148,11 @@ final class ConditionOperators {
     }
   }
 
+  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
+  private static final class UnaryNotOperator extends AbstractNotOperator {}
+
   @PrefixOperator(precedence = OPERATOR_PRECEDENCE_NOT_KEYWORD, leftAssociative = false)
-  private static final class KeywordNotOperator extends AbstractOperator {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands) {
-      return EvaluationValue.booleanValue(!ConditionValues.isTruthy(operands[0]));
-    }
-  }
+  private static final class KeywordNotOperator extends AbstractNotOperator {}
 
   @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
   private static final class SafePrefixPlusOperator extends AbstractOperator {

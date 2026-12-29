@@ -205,6 +205,95 @@ class ConditionExpressionEvaluatorTest {
 
     // Attributes named e / pi are NOT shadowed by math constants
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("e == 10 && pi == 20"), item));
+
+    // Parenthesized NOT after equality/logical operators evaluates accurately
+    Item boolItem = itemWith(Map.of("status", "CLOSED", "flag", false, "otherFlag", false));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == 'OPEN' AND flag == (NOT otherFlag)"), boolItem));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == 'OPEN' OR flag == (NOT otherFlag)"), boolItem));
+    Item trueBoolItem = itemWith(Map.of("status", "OPEN", "flag", false, "otherFlag", true));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == 'OPEN' AND flag == (NOT otherFlag)"), trueBoolItem));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == 'OPEN' OR flag == (NOT otherFlag)"), trueBoolItem));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("NOT status = 'CLOSED' AND NOT flag"), trueBoolItem));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("NOT !otherFlag"), trueBoolItem));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("NOT NOT flag"), trueBoolItem));
+
+    // Float decimal precision preserved (0.1f == 0.1 without double-widening drift)
+    Item floatItem =
+        itemWith(
+            Map.of(
+                "f",
+                0.1f,
+                "l",
+                10L,
+                "s",
+                (short) 2,
+                "b",
+                (byte) 3,
+                "bi",
+                java.math.BigInteger.valueOf(4),
+                "bd",
+                new java.math.BigDecimal("5.25")));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("f == 0.1 && l == 10 && s == 2 && b == 3 && bi == 4 && bd == 5.25"),
+            floatItem));
+  }
+
+  @Test
+  void compiledExpressionTracksItemAttributeNeedAndLazyPathAvoidsSiblingConversion() {
+    assertFalse(
+        ConditionExpressionEvaluator.compile(Condition.of("item_exists()")).needsItemAttributes());
+    assertFalse(
+        ConditionExpressionEvaluator.compile(Condition.of("item_not_exists()"))
+            .needsItemAttributes());
+    assertFalse(
+        ConditionExpressionEvaluator.compile(Condition.of("item_exists() && params.ok == true"))
+            .needsItemAttributes());
+    assertTrue(
+        ConditionExpressionEvaluator.compile(Condition.of("status == 'OPEN'"))
+            .needsItemAttributes());
+    assertTrue(
+        ConditionExpressionEvaluator.compile(Condition.of("attribute_exists(status)"))
+            .needsItemAttributes());
+    assertTrue(
+        ConditionExpressionEvaluator.compile(Condition.of("attr('status') == 'OPEN'"))
+            .needsItemAttributes());
+
+    // Sibling attribute containing NaN inside the same nested map/params is never touched
+    Map<String, Object> nested = new HashMap<>();
+    nested.put("city", "Warsaw");
+    nested.put("badSibling", Double.NaN);
+    nested.put("nullLeaf", null);
+    Map<String, Object> params = new HashMap<>();
+    params.put("expectedCity", "Warsaw");
+    params.put("unusedBad", Double.POSITIVE_INFINITY);
+    Item item = itemWith(Map.of("profile", nested));
+
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("profile.city == params.expectedCity", params), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(Condition.of("profile.nullLeaf == null"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("attribute_exists(profile.nullLeaf)"), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("attribute_exists(profile.missingLeaf)"), item));
+    // Non-raw-path structure access (attr(...).city) still resolves cleanly
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("attr('profile').city == 'Warsaw'"), item));
   }
 
   @Test
@@ -506,6 +595,28 @@ class ConditionExpressionEvaluatorTest {
         "a.size(x)",
         "a[]",
         "a[1, 2]",
+        "status == 'OPEN' AND flag == NOT otherFlag",
+        "status == 'OPEN' OR flag == NOT otherFlag",
+        "flag == NOT otherFlag",
+        "a == 1 && !NOT false",
+        "!NOT a",
+        "a + NOT b",
+        "-NOT a",
+        "contains(arr, = 1, 'x')",
+        "contains(arr, (= 'x'), 'y')",
+        "contains(arr, (OR true), 'y')",
+        "begins_with(obj.e, = 'hello', 'he')",
+        "attribute_exists(obj, .e)",
+        "size(obj, .e) == 5",
+        "contains(arr 'x')",
+        "begins_with('hello' 'he')",
+        "attr('obj' 'e') == 1",
+        "contains(arr[0] 'x')",
+        "contains(arr[0 1])",
+        "123.foo == 1",
+        "'abc'.foo == 1",
+        "a !b",
+        "a NOT b",
         "RANDOM() > 0",
         "STR_MATCHES(status, '.*')",
         "2 ^ 100 > 0",

@@ -17,6 +17,7 @@ import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -24,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 /** Validates and evaluates DynamoDB-style condition expressions using a sandboxed EvalEx parser. */
 public final class ConditionExpressionEvaluator {
@@ -31,16 +33,46 @@ public final class ConditionExpressionEvaluator {
   static final int MAX_RECURSION_DEPTH = 64;
   private static final int AST_CACHE_MAX_SIZE = 256;
 
+  private static final Object UNDEFINED_SENTINEL = new Object();
+  private static final Object NOT_RAW_PATH = new Object();
+
   private enum NestingFrame {
     GROUP_PAREN,
     FUNC_PAREN,
     ARRAY
   }
 
+  /** Pre-validated, immutable compiled condition expression for zero-reparse execution. */
+  public static final class CompiledExpression {
+    private final ASTNode root;
+    private final IdentityHashMap<Token, EvaluationValue> parsedNumbers;
+    private final boolean needsItemAttributes;
+
+    private CompiledExpression(
+        ASTNode root,
+        IdentityHashMap<Token, EvaluationValue> parsedNumbers,
+        boolean needsItemAttributes) {
+      this.root = root;
+      this.parsedNumbers = parsedNumbers;
+      this.needsItemAttributes = needsItemAttributes;
+    }
+
+    /** Returns {@code true} if evaluating this expression reads any stored item attributes. */
+    public boolean needsItemAttributes() {
+      return needsItemAttributes;
+    }
+
+    /** Evaluates this compiled expression against the supplied parameters and item state. */
+    public boolean evaluate(Map<String, Object> parameters, Item existingItem) {
+      return ConditionExpressionEvaluator.evaluateCompiled(this, parameters, existingItem);
+    }
+  }
+
   private static final Map<String, EvaluationValue> CONSTANTS = buildConstants();
   private static final ExpressionConfiguration PARSER_CONFIG = buildParserConfiguration();
-  private static final ConcurrentHashMap<String, ASTNode> VALID_AST_CACHE =
+  private static final ConcurrentHashMap<String, CompiledExpression> VALID_AST_CACHE =
       new ConcurrentHashMap<>();
+  private static final ConcurrentLinkedQueue<String> CACHE_ORDER = new ConcurrentLinkedQueue<>();
 
   private ConditionExpressionEvaluator() {}
 
@@ -79,54 +111,62 @@ public final class ConditionExpressionEvaluator {
     }
 
     List<ValidationResult> errors = new ArrayList<>();
-    ASTNode root = parseAndValidate(expr, errors);
-    if (errors.isEmpty() && root != null) {
-      cacheAst(expr, root);
+    CompiledExpression compiled = parseAndValidate(expr, errors);
+    if (errors.isEmpty() && compiled != null) {
+      cacheCompiled(expr, compiled);
     }
     return errors;
   }
 
-  public static void requireValid(Condition condition) {
+  public static CompiledExpression compile(Condition condition) {
     Objects.requireNonNull(condition, "Condition cannot be null");
-    getValidatedAst(condition.expression());
+    return getCompiled(condition.expression());
   }
 
   public static boolean evaluate(Condition condition, Item existingItem) {
-    Objects.requireNonNull(condition, "Condition cannot be null");
-    ASTNode root = getValidatedAst(condition.expression());
-    ItemEvaluationDataAccessor accessor =
-        new ItemEvaluationDataAccessor(existingItem, condition.parameters());
+    CompiledExpression compiled = compile(condition);
+    return evaluateCompiled(compiled, condition.parameters(), existingItem);
+  }
 
+  private static boolean evaluateCompiled(
+      CompiledExpression compiled, Map<String, Object> parameters, Item existingItem) {
+    ItemEvaluationDataAccessor accessor = new ItemEvaluationDataAccessor(existingItem, parameters);
     try {
-      EvaluationValue result = evaluateNode(root, accessor, 0);
+      EvaluationValue result = evaluateNode(compiled.root, compiled, accessor, 0);
       return ConditionValues.isTruthy(result);
     } catch (EvaluationException | NumberFormatException | ArithmeticException e) {
       return false;
     }
   }
 
-  private static ASTNode getValidatedAst(String expr) {
-    ASTNode cached = VALID_AST_CACHE.get(expr);
+  private static CompiledExpression getCompiled(String expr) {
+    CompiledExpression cached = VALID_AST_CACHE.get(expr);
     if (cached != null) {
       return cached;
     }
     List<ValidationResult> errors = new ArrayList<>();
-    ASTNode root = parseAndValidate(expr, errors);
-    if (!errors.isEmpty() || root == null) {
+    CompiledExpression compiled = parseAndValidate(expr, errors);
+    if (!errors.isEmpty() || compiled == null) {
       throw new IllegalArgumentException(errors.get(0).errorMessage());
     }
-    cacheAst(expr, root);
-    return root;
+    cacheCompiled(expr, compiled);
+    return compiled;
   }
 
-  private static void cacheAst(String expr, ASTNode ast) {
-    if (VALID_AST_CACHE.size() >= AST_CACHE_MAX_SIZE) {
-      VALID_AST_CACHE.clear();
+  private static void cacheCompiled(String expr, CompiledExpression compiled) {
+    if (VALID_AST_CACHE.putIfAbsent(expr, compiled) == null) {
+      CACHE_ORDER.offer(expr);
+      while (VALID_AST_CACHE.size() > AST_CACHE_MAX_SIZE) {
+        String oldest = CACHE_ORDER.poll();
+        if (oldest == null) {
+          break;
+        }
+        VALID_AST_CACHE.remove(oldest);
+      }
     }
-    VALID_AST_CACHE.putIfAbsent(expr, ast);
   }
 
-  private static ASTNode parseAndValidate(String expr, List<ValidationResult> errors) {
+  private static CompiledExpression parseAndValidate(String expr, List<ValidationResult> errors) {
     if (expr.isBlank()) {
       errors.add(new ValidationResult(false, "Condition expression cannot be empty"));
       return null;
@@ -173,91 +213,139 @@ public final class ConditionExpressionEvaluator {
       return null;
     }
 
-    validateAstNode(root, 0, errors, new boolean[] {false});
-    return errors.isEmpty() ? root : null;
+    IdentityHashMap<Token, EvaluationValue> parsedNumbers = new IdentityHashMap<>();
+    boolean[] depthExceededReported = {false};
+    boolean[] needsItemAttributes = {false};
+    validateAstNode(root, 0, errors, parsedNumbers, depthExceededReported, needsItemAttributes);
+    return errors.isEmpty()
+        ? new CompiledExpression(root, parsedNumbers, needsItemAttributes[0])
+        : null;
   }
 
   /**
-   * Pre-validates bracket/parenthesis pairing, comma slots, prefix/infix operand presence, and
-   * structure-separator targets so malformed token sequences never hit EvalEx's unchecked {@code
-   * ArrayDeque.pop()} or silently mis-parse across delimiters.
+   * Strict 2-state operand-vs-operator token validator. Enforces valid delimiter pairing, rejects
+   * adjacent operands, leading infix operators, malformed `.` accessors, and unparenthesized
+   * keyword {@code NOT} following higher-precedence operators before passing tokens to EvalEx's
+   * {@link ShuntingYardConverter}.
    */
   private static String validateTokenStructure(List<Token> tokens) {
     if (tokens.isEmpty()) {
       return "expression cannot be empty";
     }
     Deque<NestingFrame> frames = new ArrayDeque<>();
-    for (int i = 0; i < tokens.size(); i++) {
-      Token current = tokens.get(i);
-      Token previous = i > 0 ? tokens.get(i - 1) : null;
-      Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
-      TokenType type = current.getType();
-      TokenType nextType = next != null ? next.getType() : null;
+    boolean expectingOperand = true;
+    boolean expectFieldName = false;
+    boolean expectFuncParen = false;
+    Token previous = null;
 
-      switch (type) {
-        case BRACE_OPEN -> {
-          boolean isFuncCall = previous != null && previous.getType() == TokenType.FUNCTION;
-          frames.push(isFuncCall ? NestingFrame.FUNC_PAREN : NestingFrame.GROUP_PAREN);
-          if (nextType == null) {
-            return "unclosed parenthesis";
+    for (Token current : tokens) {
+      TokenType type = current.getType();
+
+      if (expectFieldName) {
+        if (type != TokenType.VARIABLE_OR_CONSTANT) {
+          return "expected attribute name after '.'";
+        }
+        expectFieldName = false;
+        expectingOperand = false;
+        previous = current;
+        continue;
+      }
+
+      if (expectFuncParen) {
+        if (type != TokenType.BRACE_OPEN) {
+          return "expected '(' after function name";
+        }
+        frames.push(NestingFrame.FUNC_PAREN);
+        expectFuncParen = false;
+        expectingOperand = true;
+        previous = current;
+        continue;
+      }
+
+      if (expectingOperand) {
+        switch (type) {
+          case NUMBER_LITERAL, STRING_LITERAL, VARIABLE_OR_CONSTANT -> expectingOperand = false;
+          case FUNCTION -> expectFuncParen = true;
+          case PREFIX_OPERATOR -> {
+            if ("NOT".equalsIgnoreCase(current.getValue())
+                && previous != null
+                && (previous.getType() == TokenType.PREFIX_OPERATOR
+                    || previous.getType() == TokenType.INFIX_OPERATOR)
+                && previous.getOperatorDefinition().getPrecedence()
+                    > ConditionOperators.OPERATOR_PRECEDENCE_NOT_KEYWORD) {
+              return "'"
+                  + current.getValue()
+                  + "' after '"
+                  + previous.getValue()
+                  + "' must be parenthesized";
+            }
           }
-          if (nextType == TokenType.BRACE_CLOSE && !isFuncCall) {
-            return "empty parentheses are not allowed";
+          case BRACE_OPEN -> frames.push(NestingFrame.GROUP_PAREN);
+          case BRACE_CLOSE -> {
+            if (!frames.isEmpty()
+                && frames.peek() == NestingFrame.FUNC_PAREN
+                && previous != null
+                && previous.getType() == TokenType.BRACE_OPEN) {
+              frames.pop();
+              expectingOperand = false;
+            } else {
+              return "unexpected ')'";
+            }
           }
-          if (nextType == TokenType.COMMA || nextType == TokenType.ARRAY_CLOSE) {
-            return "unexpected token '" + next.getValue() + "' after '('";
+          default -> {
+            return "unexpected token '" + current.getValue() + "'";
           }
         }
-        case ARRAY_OPEN -> {
-          frames.push(NestingFrame.ARRAY);
-          if (nextType == null
-              || nextType == TokenType.ARRAY_CLOSE
-              || nextType == TokenType.BRACE_CLOSE
-              || nextType == TokenType.COMMA) {
-            return "missing array index expression";
+      } else {
+        switch (type) {
+          case INFIX_OPERATOR -> expectingOperand = true;
+          case STRUCTURE_SEPARATOR -> {
+            if (previous == null
+                || (previous.getType() != TokenType.VARIABLE_OR_CONSTANT
+                    && previous.getType() != TokenType.BRACE_CLOSE
+                    && previous.getType() != TokenType.ARRAY_CLOSE)) {
+              return "unexpected '.'";
+            }
+            expectFieldName = true;
           }
-        }
-        case BRACE_CLOSE -> {
-          if (frames.isEmpty() || frames.peek() == NestingFrame.ARRAY) {
-            return "mismatched parentheses or brackets";
+          case ARRAY_OPEN -> {
+            frames.push(NestingFrame.ARRAY);
+            expectingOperand = true;
           }
-          frames.pop();
-        }
-        case ARRAY_CLOSE -> {
-          if (frames.isEmpty() || frames.peek() != NestingFrame.ARRAY) {
-            return "mismatched parentheses or brackets";
+          case BRACE_CLOSE -> {
+            if (frames.isEmpty() || frames.peek() == NestingFrame.ARRAY) {
+              return "mismatched parentheses or brackets";
+            }
+            frames.pop();
           }
-          frames.pop();
-        }
-        case COMMA -> {
-          if (frames.isEmpty() || frames.peek() != NestingFrame.FUNC_PAREN) {
-            return "unexpected comma outside function arguments";
+          case ARRAY_CLOSE -> {
+            if (frames.isEmpty() || frames.peek() != NestingFrame.ARRAY) {
+              return "mismatched parentheses or brackets";
+            }
+            frames.pop();
           }
-          if (nextType == null
-              || nextType == TokenType.BRACE_CLOSE
-              || nextType == TokenType.COMMA
-              || nextType == TokenType.ARRAY_CLOSE) {
-            return "missing function argument";
+          case COMMA -> {
+            if (frames.isEmpty() || frames.peek() != NestingFrame.FUNC_PAREN) {
+              return "unexpected comma outside function arguments";
+            }
+            expectingOperand = true;
           }
-        }
-        case PREFIX_OPERATOR, INFIX_OPERATOR -> {
-          if (nextType == null
-              || nextType == TokenType.BRACE_CLOSE
-              || nextType == TokenType.ARRAY_CLOSE
-              || nextType == TokenType.COMMA
-              || nextType == TokenType.INFIX_OPERATOR) {
-            return "missing operand for operator '" + current.getValue() + "'";
+          default -> {
+            return "unexpected token '" + current.getValue() + "'";
           }
-        }
-        case STRUCTURE_SEPARATOR -> {
-          if (nextType != TokenType.VARIABLE_OR_CONSTANT) {
-            return "expected attribute name after '.'";
-          }
-        }
-        default -> {
-          // literals, identifiers, functions validated by ShuntingYardConverter and AST checks
         }
       }
+      previous = current;
+    }
+
+    if (expectFieldName) {
+      return "expected attribute name after '.'";
+    }
+    if (expectFuncParen) {
+      return "expected '(' after function name";
+    }
+    if (expectingOperand) {
+      return "unexpected end of expression";
     }
     if (!frames.isEmpty()) {
       return "unclosed parenthesis or bracket";
@@ -278,7 +366,12 @@ public final class ConditionExpressionEvaluator {
   }
 
   private static void validateAstNode(
-      ASTNode node, int depth, List<ValidationResult> errors, boolean[] depthExceededReported) {
+      ASTNode node,
+      int depth,
+      List<ValidationResult> errors,
+      IdentityHashMap<Token, EvaluationValue> parsedNumbers,
+      boolean[] depthExceededReported,
+      boolean[] needsItemAttributes) {
     if (depth > MAX_RECURSION_DEPTH) {
       if (!depthExceededReported[0]) {
         depthExceededReported[0] = true;
@@ -292,51 +385,79 @@ public final class ConditionExpressionEvaluator {
     }
 
     Token token = node.getToken();
-    if (token.getType() == TokenType.NUMBER_LITERAL) {
-      try {
-        EvaluationValue.numberOfString(
-            token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT);
-      } catch (NumberFormatException | ArithmeticException e) {
-        errors.add(
-            new ValidationResult(
-                false,
-                "Invalid condition expression: invalid numeric literal '"
-                    + token.getValue()
-                    + "'"));
-      }
-    } else if (token.getType() == TokenType.FUNCTION) {
-      String fnName = token.getValue();
-      if ("attribute_exists".equalsIgnoreCase(fnName)
-          || "attribute_not_exists".equalsIgnoreCase(fnName)) {
-        if (node.getParameters().size() != 1 || !isItemAttributePath(node.getParameters().get(0))) {
+    switch (token.getType()) {
+      case NUMBER_LITERAL -> {
+        try {
+          parsedNumbers.put(
+              token,
+              EvaluationValue.numberOfString(
+                  token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
+        } catch (NumberFormatException | ArithmeticException e) {
           errors.add(
               new ValidationResult(
                   false,
-                  "Invalid condition expression: " + fnName + " requires an item attribute path"));
+                  "Invalid condition expression: invalid numeric literal '"
+                      + token.getValue()
+                      + "'"));
         }
-      } else if ("attr".equalsIgnoreCase(fnName)) {
-        if (node.getParameters().isEmpty()) {
-          errors.add(
-              new ValidationResult(
-                  false,
-                  "Invalid condition expression: attr requires at least one string segment"));
-        } else {
-          for (ASTNode segment : node.getParameters()) {
-            if (segment.getToken().getType() != TokenType.STRING_LITERAL
-                || segment.getToken().getValue().isEmpty()) {
-              errors.add(
-                  new ValidationResult(
-                      false,
-                      "Invalid condition expression: attr segments must be non-empty string"
-                          + " literals"));
+      }
+      case VARIABLE_OR_CONSTANT -> {
+        String name = token.getValue();
+        if (!CONSTANTS.containsKey(name)
+            && !ItemEvaluationDataAccessor.PARAMS_VARIABLE.equals(name)) {
+          needsItemAttributes[0] = true;
+        }
+      }
+      case FUNCTION -> {
+        String fnName = token.getValue();
+        if ("attribute_exists".equalsIgnoreCase(fnName)
+            || "attribute_not_exists".equalsIgnoreCase(fnName)) {
+          needsItemAttributes[0] = true;
+          if (node.getParameters().size() != 1
+              || !isItemAttributePath(node.getParameters().get(0))) {
+            errors.add(
+                new ValidationResult(
+                    false,
+                    "Invalid condition expression: "
+                        + fnName
+                        + " requires an item attribute path"));
+          }
+        } else if ("attr".equalsIgnoreCase(fnName)) {
+          needsItemAttributes[0] = true;
+          if (node.getParameters().isEmpty()) {
+            errors.add(
+                new ValidationResult(
+                    false,
+                    "Invalid condition expression: attr requires at least one string segment"));
+          } else {
+            for (ASTNode segment : node.getParameters()) {
+              if (segment.getToken().getType() != TokenType.STRING_LITERAL
+                  || segment.getToken().getValue().isEmpty()) {
+                errors.add(
+                    new ValidationResult(
+                        false,
+                        "Invalid condition expression: attr segments must be non-empty string"
+                            + " literals"));
+              }
             }
           }
         }
       }
+      default -> {
+        // other nodes validated by children traversal
+      }
     }
 
-    for (ASTNode child : node.getParameters()) {
-      validateAstNode(child, depth + 1, errors, depthExceededReported);
+    List<ASTNode> children = node.getParameters();
+    int childLimit = token.getType() == TokenType.STRUCTURE_SEPARATOR ? 1 : children.size();
+    for (int i = 0; i < childLimit; i++) {
+      validateAstNode(
+          children.get(i),
+          depth + 1,
+          errors,
+          parsedNumbers,
+          depthExceededReported,
+          needsItemAttributes);
     }
   }
 
@@ -357,16 +478,21 @@ public final class ConditionExpressionEvaluator {
   }
 
   private static EvaluationValue evaluateNode(
-      ASTNode node, ItemEvaluationDataAccessor accessor, int depth) throws EvaluationException {
+      ASTNode node, CompiledExpression compiled, ItemEvaluationDataAccessor accessor, int depth)
+      throws EvaluationException {
     if (depth > MAX_RECURSION_DEPTH) {
       throw new EvaluationException(node.getToken(), "Max recursion depth exceeded");
     }
 
     Token token = node.getToken();
     return switch (token.getType()) {
-      case NUMBER_LITERAL ->
-          EvaluationValue.numberOfString(
-              token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT);
+      case NUMBER_LITERAL -> {
+        EvaluationValue preParsed = compiled.parsedNumbers.get(token);
+        yield preParsed != null
+            ? preParsed
+            : EvaluationValue.numberOfString(
+                token.getValue(), ExpressionConfiguration.DEFAULT_MATH_CONTEXT);
+      }
       case STRING_LITERAL -> EvaluationValue.stringValue(token.getValue());
       case VARIABLE_OR_CONSTANT -> {
         EvaluationValue constant = CONSTANTS.get(token.getValue());
@@ -377,59 +503,142 @@ public final class ConditionExpressionEvaluator {
         yield data != null ? data : EvaluationValue.UNDEFINED;
       }
       case PREFIX_OPERATOR -> {
-        EvaluationValue operand = evaluateNode(node.getParameters().get(0), accessor, depth + 1);
+        EvaluationValue operand =
+            evaluateNode(node.getParameters().get(0), compiled, accessor, depth + 1);
         yield token.getOperatorDefinition().evaluate(null, token, operand);
       }
-      case INFIX_OPERATOR -> evaluateInfix(node, token, accessor, depth);
-      case ARRAY_INDEX -> evaluateSafeArrayIndex(node, accessor, depth);
-      case STRUCTURE_SEPARATOR -> evaluateSafeStructureAccess(node, accessor, depth);
-      case FUNCTION -> evaluateFunction(node, token, accessor, depth);
+      case INFIX_OPERATOR -> evaluateInfix(node, token, compiled, accessor, depth);
+      case ARRAY_INDEX -> evaluateSafeArrayIndex(node, compiled, accessor, depth);
+      case STRUCTURE_SEPARATOR -> evaluateSafeStructureAccess(node, compiled, accessor, depth);
+      case FUNCTION -> evaluateFunction(node, token, compiled, accessor, depth);
       default -> EvaluationValue.UNDEFINED;
     };
   }
 
   private static EvaluationValue evaluateInfix(
-      ASTNode node, Token token, ItemEvaluationDataAccessor accessor, int depth)
+      ASTNode node,
+      Token token,
+      CompiledExpression compiled,
+      ItemEvaluationDataAccessor accessor,
+      int depth)
       throws EvaluationException {
     OperatorIfc op = token.getOperatorDefinition();
     ASTNode leftNode = node.getParameters().get(0);
     ASTNode rightNode = node.getParameters().get(1);
     if (op instanceof ConditionOperators.LazyBooleanOperator lazyOp) {
       return lazyOp.evaluateLazy(
-          leftNode, rightNode, child -> evaluateUnchecked(child, accessor, depth + 1));
+          leftNode, rightNode, child -> evaluateUnchecked(child, compiled, accessor, depth + 1));
     }
-    EvaluationValue left = evaluateNode(leftNode, accessor, depth + 1);
-    EvaluationValue right = evaluateNode(rightNode, accessor, depth + 1);
+    EvaluationValue left = evaluateNode(leftNode, compiled, accessor, depth + 1);
+    EvaluationValue right = evaluateNode(rightNode, compiled, accessor, depth + 1);
     return op.evaluate(null, token, left, right);
   }
 
-  private static EvaluationValue evaluateSafeArrayIndex(
-      ASTNode node, ItemEvaluationDataAccessor accessor, int depth) throws EvaluationException {
-    EvaluationValue array = evaluateNode(node.getParameters().get(0), accessor, depth + 1);
-    EvaluationValue indexValue = evaluateNode(node.getParameters().get(1), accessor, depth + 1);
-    if (!array.isArrayValue() || !indexValue.isNumberValue()) {
-      return EvaluationValue.UNDEFINED;
+  /**
+   * Walks raw {@link Map}/{@link List} paths rooted at an item attribute or {@code params} so
+   * nested lookups only convert the final resolved leaf instead of eagerly converting entire
+   * subtrees.
+   */
+  private static Object resolveRawPath(
+      ASTNode node, CompiledExpression compiled, ItemEvaluationDataAccessor accessor, int depth)
+      throws EvaluationException {
+    if (depth > MAX_RECURSION_DEPTH) {
+      throw new EvaluationException(node.getToken(), "Max recursion depth exceeded");
+    }
+    Token token = node.getToken();
+    return switch (token.getType()) {
+      case VARIABLE_OR_CONSTANT -> {
+        String name = token.getValue();
+        if (CONSTANTS.containsKey(name)) {
+          yield NOT_RAW_PATH;
+        }
+        if (ItemEvaluationDataAccessor.PARAMS_VARIABLE.equals(name)) {
+          yield accessor.rawParams();
+        }
+        if (!accessor.itemExists() || !accessor.rawAttributes().containsKey(name)) {
+          yield UNDEFINED_SENTINEL;
+        }
+        yield accessor.rawAttributes().get(name);
+      }
+      case STRUCTURE_SEPARATOR -> {
+        Object parent = resolveRawPath(node.getParameters().get(0), compiled, accessor, depth + 1);
+        if (parent == NOT_RAW_PATH) {
+          yield NOT_RAW_PATH;
+        }
+        if (parent == UNDEFINED_SENTINEL || !(parent instanceof Map<?, ?> map)) {
+          yield UNDEFINED_SENTINEL;
+        }
+        String field = node.getParameters().get(1).getToken().getValue();
+        yield map.containsKey(field) ? map.get(field) : UNDEFINED_SENTINEL;
+      }
+      case ARRAY_INDEX -> {
+        Object parent = resolveRawPath(node.getParameters().get(0), compiled, accessor, depth + 1);
+        if (parent == NOT_RAW_PATH) {
+          yield NOT_RAW_PATH;
+        }
+        if (parent == UNDEFINED_SENTINEL || !(parent instanceof List<?> list)) {
+          yield UNDEFINED_SENTINEL;
+        }
+        EvaluationValue indexValue =
+            evaluateNode(node.getParameters().get(1), compiled, accessor, depth + 1);
+        int idx = extractListIndex(indexValue, list.size());
+        yield idx >= 0 ? list.get(idx) : UNDEFINED_SENTINEL;
+      }
+      default -> NOT_RAW_PATH;
+    };
+  }
+
+  private static int extractListIndex(EvaluationValue indexValue, int size) {
+    if (!indexValue.isNumberValue()) {
+      return -1;
     }
     BigDecimal rawIndex = indexValue.getNumberValue();
     if (rawIndex.signum() < 0) {
-      return EvaluationValue.UNDEFINED;
+      return -1;
     }
     int idx;
     try {
       idx = rawIndex.intValueExact();
     } catch (ArithmeticException e) {
+      return -1;
+    }
+    return idx < size ? idx : -1;
+  }
+
+  private static EvaluationValue evaluateSafeArrayIndex(
+      ASTNode node, CompiledExpression compiled, ItemEvaluationDataAccessor accessor, int depth)
+      throws EvaluationException {
+    Object raw = resolveRawPath(node, compiled, accessor, depth);
+    if (raw != NOT_RAW_PATH) {
+      return raw == UNDEFINED_SENTINEL
+          ? EvaluationValue.UNDEFINED
+          : ConditionValues.toEvaluationValue(raw);
+    }
+
+    EvaluationValue array =
+        evaluateNode(node.getParameters().get(0), compiled, accessor, depth + 1);
+    EvaluationValue indexValue =
+        evaluateNode(node.getParameters().get(1), compiled, accessor, depth + 1);
+    if (!array.isArrayValue()) {
       return EvaluationValue.UNDEFINED;
     }
     List<EvaluationValue> elements = array.getArrayValue();
-    if (idx >= elements.size()) {
-      return EvaluationValue.UNDEFINED;
-    }
-    return elements.get(idx);
+    int idx = extractListIndex(indexValue, elements.size());
+    return idx >= 0 ? elements.get(idx) : EvaluationValue.UNDEFINED;
   }
 
   private static EvaluationValue evaluateSafeStructureAccess(
-      ASTNode node, ItemEvaluationDataAccessor accessor, int depth) throws EvaluationException {
-    EvaluationValue structure = evaluateNode(node.getParameters().get(0), accessor, depth + 1);
+      ASTNode node, CompiledExpression compiled, ItemEvaluationDataAccessor accessor, int depth)
+      throws EvaluationException {
+    Object raw = resolveRawPath(node, compiled, accessor, depth);
+    if (raw != NOT_RAW_PATH) {
+      return raw == UNDEFINED_SENTINEL
+          ? EvaluationValue.UNDEFINED
+          : ConditionValues.toEvaluationValue(raw);
+    }
+
+    EvaluationValue structure =
+        evaluateNode(node.getParameters().get(0), compiled, accessor, depth + 1);
     if (!structure.isStructureValue()) {
       return EvaluationValue.UNDEFINED;
     }
@@ -438,19 +647,23 @@ public final class ConditionExpressionEvaluator {
   }
 
   private static EvaluationValue evaluateFunction(
-      ASTNode node, Token token, ItemEvaluationDataAccessor accessor, int depth)
+      ASTNode node,
+      Token token,
+      CompiledExpression compiled,
+      ItemEvaluationDataAccessor accessor,
+      int depth)
       throws EvaluationException {
     FunctionIfc fn = token.getFunctionDefinition();
     if (fn instanceof ConditionFunctions.LazyPathFunction lazyFn) {
       return lazyFn.evaluatePath(
           node.getParameters().get(0),
           accessor,
-          child -> evaluateUnchecked(child, accessor, depth + 1));
+          child -> evaluateUnchecked(child, compiled, accessor, depth + 1));
     }
     List<ASTNode> argNodes = node.getParameters();
     EvaluationValue[] argValues = new EvaluationValue[argNodes.size()];
     for (int i = 0; i < argNodes.size(); i++) {
-      argValues[i] = evaluateNode(argNodes.get(i), accessor, depth + 1);
+      argValues[i] = evaluateNode(argNodes.get(i), compiled, accessor, depth + 1);
     }
     if (fn instanceof ConditionFunctions.ContextFunction ctxFn) {
       return ctxFn.evaluateWithContext(accessor, argValues);
@@ -459,9 +672,9 @@ public final class ConditionExpressionEvaluator {
   }
 
   private static EvaluationValue evaluateUnchecked(
-      ASTNode node, ItemEvaluationDataAccessor accessor, int depth) {
+      ASTNode node, CompiledExpression compiled, ItemEvaluationDataAccessor accessor, int depth) {
     try {
-      return evaluateNode(node, accessor, depth);
+      return evaluateNode(node, compiled, accessor, depth);
     } catch (EvaluationException | NumberFormatException | ArithmeticException e) {
       return EvaluationValue.UNDEFINED;
     }

@@ -194,6 +194,12 @@ class TransactionContextTest {
     context.delete(TABLE, KEY, Condition.of("status == 'OPEN'"));
     assertReadOptionsOwnedDuringCallAndClosedAfter();
     verify(transaction).delete(eq(columnFamily), any(byte[].class));
+
+    // Existence-only condition skips Kryo deserialization (succeeds even on non-Kryo raw bytes)
+    stubGetForUpdate(true, new byte[] {1, 2, 3});
+    context.delete(TABLE, KEY, Condition.of("item_exists()"));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction, times(2)).delete(eq(columnFamily), any(byte[].class));
   }
 
   @Test

@@ -30,56 +30,46 @@ final class ConditionValues {
    * unsupported Java types (including non-standard {@link Number} subclasses).
    */
   static EvaluationValue toEvaluationValue(Object value) {
-    if (value == null) {
-      return EvaluationValue.NULL_VALUE;
-    }
-    if (value instanceof String s) {
-      return EvaluationValue.stringValue(s);
-    }
-    if (value instanceof Boolean b) {
-      return EvaluationValue.booleanValue(b);
-    }
-    if (value instanceof BigDecimal bd) {
-      return EvaluationValue.numberValue(bd);
-    }
-    if (value instanceof BigInteger bi) {
-      return EvaluationValue.numberValue(
-          new BigDecimal(bi, ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
-    }
-    if (value instanceof Double d) {
-      return Double.isFinite(d)
-          ? EvaluationValue.numberValue(
-              new BigDecimal(Double.toString(d), ExpressionConfiguration.DEFAULT_MATH_CONTEXT))
-          : EvaluationValue.UNDEFINED;
-    }
-    if (value instanceof Float f) {
-      return Float.isFinite(f)
-          ? EvaluationValue.numberValue(BigDecimal.valueOf(f))
-          : EvaluationValue.UNDEFINED;
-    }
-    if (value instanceof Long l) {
-      return EvaluationValue.numberValue(BigDecimal.valueOf(l));
-    }
-    if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
-      return EvaluationValue.numberValue(BigDecimal.valueOf(((Number) value).longValue()));
-    }
-    if (value instanceof List<?> list) {
-      List<EvaluationValue> converted = new ArrayList<>(list.size());
-      for (Object elem : list) {
-        converted.add(toEvaluationValue(elem));
-      }
-      return EvaluationValue.arrayValue(converted);
-    }
-    if (value instanceof Map<?, ?> map) {
-      Map<String, EvaluationValue> converted = new HashMap<>(map.size());
-      for (Map.Entry<?, ?> entry : map.entrySet()) {
-        if (entry.getKey() != null) {
-          converted.put(entry.getKey().toString(), toEvaluationValue(entry.getValue()));
+    return switch (value) {
+      case null -> EvaluationValue.NULL_VALUE;
+      case String s -> EvaluationValue.stringValue(s);
+      case Boolean b -> EvaluationValue.booleanValue(b);
+      case BigDecimal bd -> EvaluationValue.numberValue(bd);
+      case BigInteger bi ->
+          EvaluationValue.numberValue(
+              new BigDecimal(bi, ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
+      case Double d ->
+          Double.isFinite(d)
+              ? EvaluationValue.numberValue(
+                  new BigDecimal(Double.toString(d), ExpressionConfiguration.DEFAULT_MATH_CONTEXT))
+              : EvaluationValue.UNDEFINED;
+      case Float f ->
+          Float.isFinite(f)
+              ? EvaluationValue.numberValue(
+                  new BigDecimal(Float.toString(f), ExpressionConfiguration.DEFAULT_MATH_CONTEXT))
+              : EvaluationValue.UNDEFINED;
+      case Long l -> EvaluationValue.numberValue(BigDecimal.valueOf(l));
+      case Integer i -> EvaluationValue.numberValue(BigDecimal.valueOf(i));
+      case Short s -> EvaluationValue.numberValue(BigDecimal.valueOf(s));
+      case Byte b -> EvaluationValue.numberValue(BigDecimal.valueOf(b));
+      case List<?> list -> {
+        List<EvaluationValue> converted = new ArrayList<>(list.size());
+        for (Object elem : list) {
+          converted.add(toEvaluationValue(elem));
         }
+        yield EvaluationValue.arrayValue(converted);
       }
-      return EvaluationValue.structureValue(converted);
-    }
-    return EvaluationValue.UNDEFINED;
+      case Map<?, ?> map -> {
+        Map<String, EvaluationValue> converted = HashMap.newHashMap(map.size());
+        for (Map.Entry<?, ?> entry : map.entrySet()) {
+          if (entry.getKey() != null) {
+            converted.put(entry.getKey().toString(), toEvaluationValue(entry.getValue()));
+          }
+        }
+        yield EvaluationValue.structureValue(converted);
+      }
+      default -> EvaluationValue.UNDEFINED;
+    };
   }
 
   static boolean areEqual(EvaluationValue left, EvaluationValue right) {

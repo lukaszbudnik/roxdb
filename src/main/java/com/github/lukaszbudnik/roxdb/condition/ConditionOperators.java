@@ -7,23 +7,37 @@ import static com.ezylang.evalex.operators.OperatorIfc.OPERATOR_PRECEDENCE_EQUAL
 import static com.ezylang.evalex.operators.OperatorIfc.OPERATOR_PRECEDENCE_OR;
 import static com.ezylang.evalex.operators.OperatorIfc.OPERATOR_PRECEDENCE_UNARY;
 
-import com.ezylang.evalex.EvaluationException;
 import com.ezylang.evalex.Expression;
+import com.ezylang.evalex.config.ExpressionConfiguration;
 import com.ezylang.evalex.config.MapBasedOperatorDictionary;
 import com.ezylang.evalex.config.OperatorDictionaryIfc;
 import com.ezylang.evalex.data.EvaluationValue;
 import com.ezylang.evalex.operators.AbstractOperator;
 import com.ezylang.evalex.operators.InfixOperator;
 import com.ezylang.evalex.operators.PrefixOperator;
+import com.ezylang.evalex.parser.ASTNode;
 import com.ezylang.evalex.parser.Token;
+import java.math.BigDecimal;
 import java.math.MathContext;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 /** Deterministic, type-safe operator dictionary for condition expressions. */
 final class ConditionOperators {
   // Between AND (4) and equality (7) so `NOT status = 'LOCKED'` parses as `NOT (status = 'LOCKED')`
   private static final int OPERATOR_PRECEDENCE_NOT_KEYWORD = 5;
+
+  @FunctionalInterface
+  interface DecimalBiOp {
+    BigDecimal apply(BigDecimal left, BigDecimal right, MathContext mc);
+  }
+
+  interface LazyBooleanOperator {
+    EvaluationValue evaluateLazy(
+        ASTNode leftNode, ASTNode rightNode, Function<ASTNode, EvaluationValue> evaluator);
+  }
 
   private ConditionOperators() {}
 
@@ -32,16 +46,16 @@ final class ConditionOperators {
     return MapBasedOperatorDictionary.ofOperators(
         Map.entry("+", new SafePrefixPlusOperator()),
         Map.entry("-", new SafePrefixMinusOperator()),
-        Map.entry("+", new SafeInfixPlusOperator()),
-        Map.entry("-", new SafeInfixMinusOperator()),
+        Map.entry("+", new SafeAdditiveOperator(BigDecimal::add)),
+        Map.entry("-", new SafeAdditiveOperator(BigDecimal::subtract)),
         Map.entry("=", new EqualsOperator()),
         Map.entry("==", new EqualsOperator()),
         Map.entry("!=", new NotEqualsOperator()),
         Map.entry("<>", new NotEqualsOperator()),
-        Map.entry("<", new LessOperator()),
-        Map.entry("<=", new LessOrEqualOperator()),
-        Map.entry(">", new GreaterOperator()),
-        Map.entry(">=", new GreaterOrEqualOperator()),
+        Map.entry("<", new RelationalOperator(cmp -> cmp < 0)),
+        Map.entry("<=", new RelationalOperator(cmp -> cmp <= 0)),
+        Map.entry(">", new RelationalOperator(cmp -> cmp > 0)),
+        Map.entry(">=", new RelationalOperator(cmp -> cmp >= 0)),
         Map.entry("&&", new LogicalAndOperator()),
         Map.entry("AND", new LogicalAndOperator()),
         Map.entry("||", new LogicalOrOperator()),
@@ -72,78 +86,63 @@ final class ConditionOperators {
   }
 
   @InfixOperator(precedence = OPERATOR_PRECEDENCE_COMPARISON)
-  private static final class LessOperator extends AbstractOperator {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands) {
-      OptionalInt cmp = ConditionValues.compare(operands[0], operands[1]);
-      return EvaluationValue.booleanValue(cmp.isPresent() && cmp.getAsInt() < 0);
-    }
-  }
+  private static final class RelationalOperator extends AbstractOperator {
+    private final IntPredicate comparisonPredicate;
 
-  @InfixOperator(precedence = OPERATOR_PRECEDENCE_COMPARISON)
-  private static final class LessOrEqualOperator extends AbstractOperator {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands) {
-      OptionalInt cmp = ConditionValues.compare(operands[0], operands[1]);
-      return EvaluationValue.booleanValue(cmp.isPresent() && cmp.getAsInt() <= 0);
+    private RelationalOperator(IntPredicate comparisonPredicate) {
+      this.comparisonPredicate = comparisonPredicate;
     }
-  }
 
-  @InfixOperator(precedence = OPERATOR_PRECEDENCE_COMPARISON)
-  private static final class GreaterOperator extends AbstractOperator {
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token operatorToken, EvaluationValue... operands) {
       OptionalInt cmp = ConditionValues.compare(operands[0], operands[1]);
-      return EvaluationValue.booleanValue(cmp.isPresent() && cmp.getAsInt() > 0);
-    }
-  }
-
-  @InfixOperator(precedence = OPERATOR_PRECEDENCE_COMPARISON)
-  private static final class GreaterOrEqualOperator extends AbstractOperator {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands) {
-      OptionalInt cmp = ConditionValues.compare(operands[0], operands[1]);
-      return EvaluationValue.booleanValue(cmp.isPresent() && cmp.getAsInt() >= 0);
+      return EvaluationValue.booleanValue(
+          cmp.isPresent() && comparisonPredicate.test(cmp.getAsInt()));
     }
   }
 
   @InfixOperator(precedence = OPERATOR_PRECEDENCE_AND, operandsLazy = true)
-  private static final class LogicalAndOperator extends AbstractOperator {
+  private static final class LogicalAndOperator extends AbstractOperator
+      implements LazyBooleanOperator {
     @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands)
-        throws EvaluationException {
-      boolean left =
-          ConditionValues.isTruthy(expression.evaluateSubtree(operands[0].getExpressionNode()));
-      if (!left) {
+    public EvaluationValue evaluateLazy(
+        ASTNode leftNode, ASTNode rightNode, Function<ASTNode, EvaluationValue> evaluator) {
+      if (!ConditionValues.isTruthy(evaluator.apply(leftNode))) {
         return EvaluationValue.FALSE;
       }
+      return EvaluationValue.booleanValue(ConditionValues.isTruthy(evaluator.apply(rightNode)));
+    }
+
+    @Override
+    public EvaluationValue evaluate(
+        Expression expression, Token operatorToken, EvaluationValue... operands) {
       return EvaluationValue.booleanValue(
-          ConditionValues.isTruthy(expression.evaluateSubtree(operands[1].getExpressionNode())));
+          ConditionValues.isTruthy(operands[0]) && ConditionValues.isTruthy(operands[1]));
     }
   }
 
   @InfixOperator(precedence = OPERATOR_PRECEDENCE_OR, operandsLazy = true)
-  private static final class LogicalOrOperator extends AbstractOperator {
+  private static final class LogicalOrOperator extends AbstractOperator
+      implements LazyBooleanOperator {
     @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands)
-        throws EvaluationException {
-      boolean left =
-          ConditionValues.isTruthy(expression.evaluateSubtree(operands[0].getExpressionNode()));
-      if (left) {
+    public EvaluationValue evaluateLazy(
+        ASTNode leftNode, ASTNode rightNode, Function<ASTNode, EvaluationValue> evaluator) {
+      if (ConditionValues.isTruthy(evaluator.apply(leftNode))) {
         return EvaluationValue.TRUE;
       }
+      return EvaluationValue.booleanValue(ConditionValues.isTruthy(evaluator.apply(rightNode)));
+    }
+
+    @Override
+    public EvaluationValue evaluate(
+        Expression expression, Token operatorToken, EvaluationValue... operands) {
       return EvaluationValue.booleanValue(
-          ConditionValues.isTruthy(expression.evaluateSubtree(operands[1].getExpressionNode())));
+          ConditionValues.isTruthy(operands[0]) || ConditionValues.isTruthy(operands[1]));
     }
   }
 
-  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY)
+  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
   private static final class UnaryNotOperator extends AbstractOperator {
     @Override
     public EvaluationValue evaluate(
@@ -161,7 +160,7 @@ final class ConditionOperators {
     }
   }
 
-  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY)
+  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
   private static final class SafePrefixPlusOperator extends AbstractOperator {
     @Override
     public EvaluationValue evaluate(
@@ -170,7 +169,7 @@ final class ConditionOperators {
     }
   }
 
-  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY)
+  @PrefixOperator(precedence = OPERATOR_PRECEDENCE_UNARY, leftAssociative = false)
   private static final class SafePrefixMinusOperator extends AbstractOperator {
     @Override
     public EvaluationValue evaluate(
@@ -178,36 +177,38 @@ final class ConditionOperators {
       if (!operands[0].isNumberValue()) {
         return EvaluationValue.UNDEFINED;
       }
-      MathContext mc = expression.getConfiguration().getMathContext();
-      return EvaluationValue.numberValue(operands[0].getNumberValue().negate(mc));
+      try {
+        return EvaluationValue.numberValue(
+            operands[0].getNumberValue().negate(ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
+      } catch (ArithmeticException e) {
+        return EvaluationValue.UNDEFINED;
+      }
     }
   }
 
   @InfixOperator(precedence = OPERATOR_PRECEDENCE_ADDITIVE)
-  private static final class SafeInfixPlusOperator extends AbstractOperator {
+  private static final class SafeAdditiveOperator extends AbstractOperator {
+    private final DecimalBiOp operation;
+
+    private SafeAdditiveOperator(DecimalBiOp operation) {
+      this.operation = operation;
+    }
+
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token operatorToken, EvaluationValue... operands) {
       if (!operands[0].isNumberValue() || !operands[1].isNumberValue()) {
         return EvaluationValue.UNDEFINED;
       }
-      MathContext mc = expression.getConfiguration().getMathContext();
-      return EvaluationValue.numberValue(
-          operands[0].getNumberValue().add(operands[1].getNumberValue(), mc));
-    }
-  }
-
-  @InfixOperator(precedence = OPERATOR_PRECEDENCE_ADDITIVE)
-  private static final class SafeInfixMinusOperator extends AbstractOperator {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token operatorToken, EvaluationValue... operands) {
-      if (!operands[0].isNumberValue() || !operands[1].isNumberValue()) {
+      try {
+        return EvaluationValue.numberValue(
+            operation.apply(
+                operands[0].getNumberValue(),
+                operands[1].getNumberValue(),
+                ExpressionConfiguration.DEFAULT_MATH_CONTEXT));
+      } catch (ArithmeticException e) {
         return EvaluationValue.UNDEFINED;
       }
-      MathContext mc = expression.getConfiguration().getMathContext();
-      return EvaluationValue.numberValue(
-          operands[0].getNumberValue().subtract(operands[1].getNumberValue(), mc));
     }
   }
 }

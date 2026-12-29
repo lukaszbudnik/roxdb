@@ -9,7 +9,9 @@ public record Condition(String expression, Map<String, Object> parameters) {
   public Condition {
     Objects.requireNonNull(expression, "Condition expression cannot be null");
     parameters =
-        parameters == null ? Map.of() : Collections.unmodifiableMap(new HashMap<>(parameters));
+        (parameters == null || parameters.isEmpty())
+            ? Map.of()
+            : Collections.unmodifiableMap(new HashMap<>(parameters));
   }
 
   public static Condition of(String expression) {

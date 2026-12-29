@@ -325,18 +325,24 @@ class RoxDBGrpcServiceRoundTripTest {
     List<ItemResponse> responses = processItems(requests);
 
     assertEquals(8, responses.size());
+    assertEquals("invalid-expr", responses.get(0).getCorrelationId());
     assertTrue(responses.get(0).hasErrors());
     assertEquals(0, responses.get(0).getErrors().getError(0).getCode());
+    assertEquals("put-if-absent", responses.get(1).getCorrelationId());
     assertTrue(responses.get(1).hasPutItemResponse());
+    assertEquals("put-duplicate", responses.get(2).getCorrelationId());
     assertTrue(responses.get(2).hasErrors());
     assertEquals(
         Status.Code.FAILED_PRECONDITION.value(),
         responses.get(2).getErrors().getError(0).getCode());
+    assertEquals("update-cas", responses.get(3).getCorrelationId());
     assertTrue(responses.get(3).hasUpdateItemResponse());
+    assertEquals("tx-rollback", responses.get(4).getCorrelationId());
     assertTrue(responses.get(4).hasErrors());
     assertEquals(
         Status.Code.FAILED_PRECONDITION.value(),
         responses.get(4).getErrors().getError(0).getCode());
+    assertEquals("get-doc", responses.get(5).getCorrelationId());
     assertEquals(
         2.0,
         responses
@@ -346,8 +352,108 @@ class RoxDBGrpcServiceRoundTripTest {
             .getAttributes()
             .getFieldsOrThrow("version")
             .getNumberValue());
+    assertEquals("get-other", responses.get(6).getCorrelationId());
     assertTrue(responses.get(6).getGetItemResponse().hasItemNotFound());
+    assertEquals("delete-ok", responses.get(7).getCorrelationId());
     assertTrue(responses.get(7).hasDeleteItemResponse());
+
+    // Post-delete get confirms removal; missing-table conditional delete creates no CF;
+    // malformed numeric literals and NaN/Infinity never kill the bidirectional stream
+    Key txKey = Key.newBuilder().setPartitionKey("user123").setSortKey("tx-ok").build();
+    Struct nanAttrs =
+        Struct.newBuilder()
+            .putFields("nan", Value.newBuilder().setNumberValue(Double.NaN).build())
+            .putFields("inf", Value.newBuilder().setNumberValue(Double.POSITIVE_INFINITY).build())
+            .putFields("status", stringValue("READY"))
+            .build();
+    Struct nanParam =
+        Struct.newBuilder()
+            .putFields("x", Value.newBuilder().setNumberValue(Double.NaN).build())
+            .build();
+
+    List<ItemResponse> followUp =
+        processItems(
+            List.of(
+                ItemRequest.newBuilder()
+                    .setCorrelationId("get-deleted")
+                    .setGetItem(ItemRequest.GetItem.newBuilder().setTable("docs").setKey(key))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("bad-hex")
+                    .setPutItem(
+                        ItemRequest.PutItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                            .setConditionExpression("0x == 1"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("huge-exp")
+                    .setPutItem(
+                        ItemRequest.PutItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                            .setConditionExpression("1e9999999999 == 1"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("put-nan")
+                    .setPutItem(
+                        ItemRequest.PutItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(txKey).setAttributes(nanAttrs)))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("update-on-nan-item")
+                    .setUpdateItem(
+                        ItemRequest.UpdateItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(txKey).setAttributes(v2Attrs))
+                            .setConditionExpression("item_exists() && status == 'READY'"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("update-with-nan-param")
+                    .setUpdateItem(
+                        ItemRequest.UpdateItem.newBuilder()
+                            .setTable("docs")
+                            .setItem(Item.newBuilder().setKey(txKey).setAttributes(v2Attrs))
+                            .setConditionExpression("version == params.x")
+                            .setConditionParams(nanParam))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("tx-cond-ok")
+                    .setTransactWriteItems(
+                        ItemRequest.TransactWriteItems.newBuilder()
+                            .addItems(
+                                ItemRequest.TransactWriteItem.newBuilder()
+                                    .setUpdate(
+                                        ItemRequest.UpdateItem.newBuilder()
+                                            .setTable("docs")
+                                            .setItem(
+                                                Item.newBuilder()
+                                                    .setKey(txKey)
+                                                    .setAttributes(v1Attrs))
+                                            .setConditionExpression("version == 2"))))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("del-missing-table")
+                    .setDeleteItem(
+                        ItemRequest.DeleteItem.newBuilder()
+                            .setTable("never_created")
+                            .setKey(key)
+                            .setConditionExpression("item_exists()"))
+                    .build()));
+
+    assertEquals(8, followUp.size());
+    assertTrue(followUp.get(0).getGetItemResponse().hasItemNotFound());
+    assertEquals(0, followUp.get(1).getErrors().getError(0).getCode());
+    assertEquals(0, followUp.get(2).getErrors().getError(0).getCode());
+    assertTrue(followUp.get(3).hasPutItemResponse());
+    assertTrue(followUp.get(4).hasUpdateItemResponse());
+    assertEquals(
+        Status.Code.FAILED_PRECONDITION.value(), followUp.get(5).getErrors().getError(0).getCode());
+    assertTrue(followUp.get(6).hasTransactWriteItemsResponse());
+    assertEquals(
+        Status.Code.FAILED_PRECONDITION.value(), followUp.get(7).getErrors().getError(0).getCode());
+    assertEquals(List.of("default", "docs"), columnFamilyNames());
   }
 
   // sends the requests on one stream and returns the responses in arrival order

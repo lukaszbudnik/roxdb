@@ -343,6 +343,7 @@ public class RoxDBImpl implements RoxDB {
   @Override
   public void executeTransaction(TransactionOperations transactionOperations)
       throws RocksDBException {
+    ensureOpen();
     try (WriteOptions writeOptions = new WriteOptions();
         Transaction transaction = db.beginTransaction(writeOptions)) {
       try {
@@ -351,17 +352,25 @@ public class RoxDBImpl implements RoxDB {
         transaction.commit();
         logger.debug("Transaction committed: {}", transaction.getID());
       } catch (ConditionCheckFailedException e) {
-        transaction.rollback();
+        rollbackQuietly(transaction, e);
         logger.debug(
             "Transaction {} rolled back due to failed condition: {}",
             transaction.getID(),
             e.getMessage());
         throw e;
       } catch (Exception e) {
-        transaction.rollback();
+        rollbackQuietly(transaction, e);
         logger.error("Transaction rolled back: {}", transaction.getID(), e);
         throw e;
       }
+    }
+  }
+
+  private void rollbackQuietly(Transaction transaction, Exception primary) {
+    try {
+      transaction.rollback();
+    } catch (RocksDBException rollbackEx) {
+      primary.addSuppressed(rollbackEx);
     }
   }
 

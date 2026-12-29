@@ -97,15 +97,13 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return switch (itemRequest.getOperationCase()) {
       case PUT_ITEM ->
           combine(
-              combine(
-                  TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
-                  validateSingleKey(itemRequest.getPutItem().getItem().getKey())),
+              TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
+              validateSingleKey(itemRequest.getPutItem().getItem().getKey()),
               validateCondition(itemRequest.getPutItem()));
       case UPDATE_ITEM ->
           combine(
-              combine(
-                  TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
-                  validateSingleKey(itemRequest.getUpdateItem().getItem().getKey())),
+              TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
+              validateSingleKey(itemRequest.getUpdateItem().getItem().getKey()),
               validateCondition(itemRequest.getUpdateItem()));
       case GET_ITEM ->
           combine(
@@ -113,9 +111,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               validateSingleKey(itemRequest.getGetItem().getKey()));
       case DELETE_ITEM ->
           combine(
-              combine(
-                  TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
-                  validateSingleKey(itemRequest.getDeleteItem().getKey())),
+              TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
+              validateSingleKey(itemRequest.getDeleteItem().getKey()),
               validateCondition(itemRequest.getDeleteItem()));
       case QUERY ->
           combine(
@@ -126,18 +123,29 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     };
   }
 
-  // table errors first, then key errors; neither input is modified
-  private static List<ValidationResult> combine(
-      List<ValidationResult> first, List<ValidationResult> second) {
-    if (first.isEmpty()) {
-      return second;
+  // combines error groups in order; none of the inputs are modified
+  @SafeVarargs
+  private static List<ValidationResult> combine(List<ValidationResult>... groups) {
+    List<ValidationResult> singleNonEmpty = null;
+    List<ValidationResult> combined = null;
+    for (List<ValidationResult> group : groups) {
+      if (group.isEmpty()) {
+        continue;
+      }
+      if (combined != null) {
+        combined.addAll(group);
+      } else if (singleNonEmpty != null) {
+        combined = new ArrayList<>(singleNonEmpty.size() + group.size());
+        combined.addAll(singleNonEmpty);
+        combined.addAll(group);
+      } else {
+        singleNonEmpty = group;
+      }
     }
-    if (second.isEmpty()) {
-      return first;
+    if (combined != null) {
+      return combined;
     }
-    List<ValidationResult> combined = new ArrayList<>(first);
-    combined.addAll(second);
-    return combined;
+    return singleNonEmpty != null ? singleNonEmpty : List.of();
   }
 
   private List<ValidationResult> validateSingleKey(com.github.lukaszbudnik.roxdb.v1.Key key) {
@@ -189,28 +197,31 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return validationResults;
   }
 
-  private List<ValidationResult> validateCondition(ItemRequest.PutItem putItem) {
-    Optional<String> expr =
-        putItem.hasConditionExpression()
-            ? Optional.of(putItem.getConditionExpression())
-            : Optional.empty();
-    return ConditionExpressionEvaluator.validate(expr, putItem.hasConditionParams());
+  private static List<ValidationResult> validateCondition(ItemRequest.PutItem putItem) {
+    return validateCondition(
+        putItem.hasConditionExpression(),
+        putItem.getConditionExpression(),
+        putItem.hasConditionParams());
   }
 
-  private List<ValidationResult> validateCondition(ItemRequest.UpdateItem updateItem) {
-    Optional<String> expr =
-        updateItem.hasConditionExpression()
-            ? Optional.of(updateItem.getConditionExpression())
-            : Optional.empty();
-    return ConditionExpressionEvaluator.validate(expr, updateItem.hasConditionParams());
+  private static List<ValidationResult> validateCondition(ItemRequest.UpdateItem updateItem) {
+    return validateCondition(
+        updateItem.hasConditionExpression(),
+        updateItem.getConditionExpression(),
+        updateItem.hasConditionParams());
   }
 
-  private List<ValidationResult> validateCondition(ItemRequest.DeleteItem deleteItem) {
-    Optional<String> expr =
-        deleteItem.hasConditionExpression()
-            ? Optional.of(deleteItem.getConditionExpression())
-            : Optional.empty();
-    return ConditionExpressionEvaluator.validate(expr, deleteItem.hasConditionParams());
+  private static List<ValidationResult> validateCondition(ItemRequest.DeleteItem deleteItem) {
+    return validateCondition(
+        deleteItem.hasConditionExpression(),
+        deleteItem.getConditionExpression(),
+        deleteItem.hasConditionParams());
+  }
+
+  private static List<ValidationResult> validateCondition(
+      boolean hasExpression, String expression, boolean hasParams) {
+    Optional<String> expr = hasExpression ? Optional.of(expression) : Optional.empty();
+    return ConditionExpressionEvaluator.validate(expr, hasParams);
   }
 
   // one pass over the items: table errors, then key errors, then condition errors, each in item
@@ -246,7 +257,7 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       keyErrors = appendErrors(keyErrors, KeyValidator.isValid(ProtoUtils.protoToModel(key)));
       conditionErrors = appendErrors(conditionErrors, itemConditionErrors);
     }
-    return combine(combine(tableErrors, keyErrors), conditionErrors);
+    return combine(tableErrors, keyErrors, conditionErrors);
   }
 
   // groups are immutable until their first error; then one buffer per group collects them in order

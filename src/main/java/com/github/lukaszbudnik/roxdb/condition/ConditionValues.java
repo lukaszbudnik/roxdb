@@ -1,13 +1,16 @@
 package com.github.lukaszbudnik.roxdb.condition;
 
+import com.ezylang.evalex.config.ExpressionConfiguration;
 import com.ezylang.evalex.data.EvaluationValue;
 import com.ezylang.evalex.data.EvaluationValue.DataType;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 
-/** Strict, null-safe comparison helpers for condition expressions. */
+/** Strict, null-safe conversion and comparison helpers for condition expressions. */
 final class ConditionValues {
   private ConditionValues() {}
 
@@ -17,6 +20,46 @@ final class ConditionValues {
 
   static boolean isUndefined(EvaluationValue value) {
     return value == null || value.getDataType() == DataType.UNDEFINED;
+  }
+
+  /**
+   * Safely converts arbitrary Java values (from RocksDB items or Protobuf Struct parameters) into
+   * {@link EvaluationValue} without throwing on non-finite floats/doubles, null map keys, or
+   * unsupported Java types.
+   */
+  static EvaluationValue toEvaluationValue(Object value, ExpressionConfiguration config) {
+    if (value == null) {
+      return EvaluationValue.NULL_VALUE;
+    }
+    if (value instanceof EvaluationValue evaluationValue) {
+      return evaluationValue;
+    }
+    if (value instanceof Double d) {
+      return Double.isFinite(d) ? EvaluationValue.of(d, config) : EvaluationValue.UNDEFINED;
+    }
+    if (value instanceof Float f) {
+      return Float.isFinite(f) ? EvaluationValue.of(f, config) : EvaluationValue.UNDEFINED;
+    }
+    if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+      return EvaluationValue.of(value, config);
+    }
+    if (value instanceof List<?> list) {
+      List<EvaluationValue> converted = new ArrayList<>(list.size());
+      for (Object elem : list) {
+        converted.add(toEvaluationValue(elem, config));
+      }
+      return EvaluationValue.arrayValue(converted);
+    }
+    if (value instanceof Map<?, ?> map) {
+      Map<String, EvaluationValue> converted = new HashMap<>(map.size());
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
+        if (entry.getKey() != null) {
+          converted.put(entry.getKey().toString(), toEvaluationValue(entry.getValue(), config));
+        }
+      }
+      return EvaluationValue.structureValue(converted);
+    }
+    return EvaluationValue.UNDEFINED;
   }
 
   static boolean areEqual(EvaluationValue left, EvaluationValue right) {

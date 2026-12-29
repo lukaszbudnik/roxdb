@@ -2,6 +2,7 @@ package com.github.lukaszbudnik.roxdb.grpc;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
 import com.github.lukaszbudnik.roxdb.rocksdb.RangeType;
 import com.github.lukaszbudnik.roxdb.rocksdb.SortKeyRange;
 import com.github.lukaszbudnik.roxdb.v1.Item;
@@ -227,5 +228,56 @@ class ProtoUtilsTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> ProtoUtils.protoToModel(ItemRequest.RangeType.UNRECOGNIZED));
+  }
+
+  @Test
+  public void testProtoToConditionForPutUpdateAndDelete() {
+    Map<String, Object> paramMap = new HashMap<>();
+    paramMap.put("expected", "OPEN");
+    paramMap.put("nullable", null);
+    Struct params = ProtoUtils.mapToStruct(paramMap);
+
+    assertTrue(
+        ProtoUtils.protoToCondition(ItemRequest.PutItem.newBuilder().setTable("t").build())
+            .isEmpty());
+    assertTrue(
+        ProtoUtils.protoToCondition(ItemRequest.UpdateItem.newBuilder().setTable("t").build())
+            .isEmpty());
+    assertTrue(
+        ProtoUtils.protoToCondition(ItemRequest.DeleteItem.newBuilder().setTable("t").build())
+            .isEmpty());
+
+    Optional<Condition> putCond =
+        ProtoUtils.protoToCondition(
+            ItemRequest.PutItem.newBuilder()
+                .setTable("t")
+                .setConditionExpression("item_not_exists()")
+                .build());
+    assertTrue(putCond.isPresent());
+    assertEquals("item_not_exists()", putCond.get().expression());
+    assertTrue(putCond.get().parameters().isEmpty());
+
+    Optional<Condition> updateCond =
+        ProtoUtils.protoToCondition(
+            ItemRequest.UpdateItem.newBuilder()
+                .setTable("t")
+                .setConditionExpression("status == params.expected")
+                .setConditionParams(params)
+                .build());
+    assertTrue(updateCond.isPresent());
+    assertEquals("OPEN", updateCond.get().parameters().get("expected"));
+    assertTrue(updateCond.get().parameters().containsKey("nullable"));
+    assertNull(updateCond.get().parameters().get("nullable"));
+
+    Optional<Condition> deleteCond =
+        ProtoUtils.protoToCondition(
+            ItemRequest.DeleteItem.newBuilder()
+                .setTable("t")
+                .setConditionExpression("status == params.expected")
+                .setConditionParams(params)
+                .build());
+    assertTrue(deleteCond.isPresent());
+    assertEquals("status == params.expected", deleteCond.get().expression());
+    assertEquals("OPEN", deleteCond.get().parameters().get("expected"));
   }
 }

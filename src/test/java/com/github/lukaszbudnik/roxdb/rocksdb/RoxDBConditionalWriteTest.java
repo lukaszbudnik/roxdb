@@ -14,6 +14,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -63,6 +64,10 @@ class RoxDBConditionalWriteTest {
     assertEquals("OPEN", updated.attributes().get("status"));
     assertEquals("alice", updated.attributes().get("owner"));
 
+    // null condition on updateItem delegates to unconditional update
+    roxDB.updateItem(TABLE, new Item(KEY, new HashMap<>(Map.of("note", "ok"))), null);
+    assertEquals("ok", roxDB.getItem(TABLE, KEY).attributes().get("note"));
+
     // stale version update fails without altering stored item
     assertThrows(
         ConditionCheckFailedException.class,
@@ -86,6 +91,53 @@ class RoxDBConditionalWriteTest {
     // passing conditional delete removes item
     roxDB.deleteItem(TABLE, KEY, Condition.of("status == 'OPEN' && version == 2"));
     assertNull(roxDB.getItem(TABLE, KEY));
+
+    // null condition on deleteItem delegates to unconditional delete
+    roxDB.putItem(TABLE, initial);
+    roxDB.deleteItem(TABLE, KEY, null);
+    assertNull(roxDB.getItem(TABLE, KEY));
+  }
+
+  @Test
+  void conditionalUpdateUpsertsMissingItemAndRejectsInvalidJavaApiCondition()
+      throws RocksDBException {
+    Key newKey = new Key("user#2", "profile");
+    roxDB.updateItem(
+        TABLE,
+        new Item(newKey, new HashMap<>(Map.of("status", "CREATED"))),
+        Condition.of("item_not_exists()"));
+    assertEquals("CREATED", roxDB.getItem(TABLE, newKey).attributes().get("status"));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            roxDB.putItem(
+                TABLE,
+                new Item(newKey, new HashMap<>(Map.of("a", 1.0))),
+                Condition.of("invalid ==")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> roxDB.deleteItem(TABLE, newKey, Condition.of("0x == 1")));
+  }
+
+  @Test
+  void conditionalOperationsAndTransactionsFailWithIllegalStateExceptionAfterClose()
+      throws RocksDBException {
+    Item item = new Item(KEY, new HashMap<>(Map.of("v", 1.0)));
+    roxDB.putItem(TABLE, item);
+    roxDB.close();
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> roxDB.putItem(TABLE, item, Condition.of("item_not_exists()")));
+    assertThrows(
+        IllegalStateException.class,
+        () -> roxDB.updateItem(TABLE, item, Condition.of("item_exists()")));
+    assertThrows(
+        IllegalStateException.class,
+        () -> roxDB.deleteItem(TABLE, KEY, Condition.of("item_exists()")));
+    assertThrows(
+        IllegalStateException.class, () -> roxDB.executeTransaction(tx -> tx.put(TABLE, item)));
   }
 
   @Test
@@ -104,13 +156,13 @@ class RoxDBConditionalWriteTest {
   }
 
   @Test
-  void conditionalTransactionRollsBackAllWritesAndSupportsReadYourOwnWrites()
+  void conditionalTransactionRollsBackCrossTableWritesAndSupportsReadYourOwnWrites()
       throws RocksDBException {
     roxDB.putItem(
         "accounts", new Item(new Key("a", "bal"), new HashMap<>(Map.of("amount", 100.0))));
-    roxDB.putItem("accounts", new Item(new Key("b", "bal"), new HashMap<>(Map.of("amount", 50.0))));
+    roxDB.putItem("ledger", new Item(new Key("b", "bal"), new HashMap<>(Map.of("amount", 50.0))));
 
-    // Second item fails condition -> first write must be rolled back completely
+    // Second item in a different table fails condition -> write in first table must roll back
     assertThrows(
         ConditionCheckFailedException.class,
         () ->
@@ -120,13 +172,13 @@ class RoxDBConditionalWriteTest {
                   new Item(new Key("a", "bal"), new HashMap<>(Map.of("amount", 80.0))),
                   Condition.of("amount >= 20"));
               tx.update(
-                  "accounts",
+                  "ledger",
                   new Item(new Key("b", "bal"), new HashMap<>(Map.of("amount", 70.0))),
                   Condition.of("amount >= 100"));
             }));
 
     assertEquals(100.0, roxDB.getItem("accounts", new Key("a", "bal")).attributes().get("amount"));
-    assertEquals(50.0, roxDB.getItem("accounts", new Key("b", "bal")).attributes().get("amount"));
+    assertEquals(50.0, roxDB.getItem("ledger", new Key("b", "bal")).attributes().get("amount"));
 
     // Read-your-own-writes inside one transaction
     roxDB.executeTransaction(tx -> {
@@ -158,7 +210,7 @@ class RoxDBConditionalWriteTest {
             executor.submit(
                 (Callable<Void>)
                     () -> {
-                      barrier.await();
+                      barrier.await(5, TimeUnit.SECONDS);
                       try {
                         roxDB.putItem(
                             "locks",
@@ -172,7 +224,7 @@ class RoxDBConditionalWriteTest {
                     }));
       }
       for (Future<Void> future : futures) {
-        future.get();
+        future.get(10, TimeUnit.SECONDS);
       }
     }
 
@@ -189,14 +241,14 @@ class RoxDBConditionalWriteTest {
     AtomicInteger winners = new AtomicInteger();
     AtomicInteger conflicts = new AtomicInteger();
 
-    // First single-round contention check: exactly one thread transitions version 0 -> 1
+    // Single-round contention check: exactly one thread transitions version 0 -> 1
     try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
       List<Future<Void>> futures = new ArrayList<>();
       for (int i = 0; i < threads; i++) {
         final int workerId = i;
         futures.add(
             executor.submit(() -> {
-              barrier.await();
+              barrier.await(5, TimeUnit.SECONDS);
               try {
                 roxDB.updateItem(
                     "counters",
@@ -211,13 +263,54 @@ class RoxDBConditionalWriteTest {
             }));
       }
       for (Future<Void> future : futures) {
-        future.get();
+        future.get(10, TimeUnit.SECONDS);
       }
     }
 
     assertEquals(1, winners.get());
     assertEquals(threads - 1, conflicts.get());
     assertEquals(1.0, roxDB.getItem("counters", KEY).attributes().get("version"));
+
+    // Multi-round optimistic CAS retry loop: 8 threads x 5 increments = 40 total increments
+    int casThreads = 8;
+    int incrementsPerThread = 5;
+    Key casKey = new Key("cas", "counter");
+    roxDB.putItem("counters", new Item(casKey, new HashMap<>(Map.of("version", 0.0))));
+    CyclicBarrier casBarrier = new CyclicBarrier(casThreads);
+    try (ExecutorService executor = Executors.newFixedThreadPool(casThreads)) {
+      List<Future<Void>> futures = new ArrayList<>();
+      for (int i = 0; i < casThreads; i++) {
+        futures.add(
+            executor.submit(() -> {
+              casBarrier.await(5, TimeUnit.SECONDS);
+              for (int step = 0; step < incrementsPerThread; step++) {
+                boolean updated = false;
+                while (!updated) {
+                  double current =
+                      ((Number) roxDB.getItem("counters", casKey).attributes().get("version"))
+                          .doubleValue();
+                  try {
+                    roxDB.updateItem(
+                        "counters",
+                        new Item(casKey, new HashMap<>(Map.of("version", current + 1.0))),
+                        Condition.of("version == params.expected", Map.of("expected", current)));
+                    updated = true;
+                  } catch (ConditionCheckFailedException ignored) {
+                    // retry on conflict
+                  }
+                }
+              }
+              return null;
+            }));
+      }
+      for (Future<Void> future : futures) {
+        future.get(15, TimeUnit.SECONDS);
+      }
+    }
+
+    assertEquals(
+        (double) (casThreads * incrementsPerThread),
+        roxDB.getItem("counters", casKey).attributes().get("version"));
   }
 
   @Test
@@ -233,7 +326,7 @@ class RoxDBConditionalWriteTest {
       for (int i = 0; i < threads; i++) {
         futures.add(
             executor.submit(() -> {
-              barrier.await();
+              barrier.await(5, TimeUnit.SECONDS);
               try {
                 roxDB.deleteItem("ephemeral", KEY, Condition.of("item_exists()"));
                 winners.incrementAndGet();
@@ -244,7 +337,7 @@ class RoxDBConditionalWriteTest {
             }));
       }
       for (Future<Void> future : futures) {
-        future.get();
+        future.get(10, TimeUnit.SECONDS);
       }
     }
 

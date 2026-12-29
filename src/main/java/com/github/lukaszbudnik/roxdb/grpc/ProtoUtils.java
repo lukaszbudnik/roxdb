@@ -131,29 +131,34 @@ public class ProtoUtils {
   }
 
   public static Optional<Condition> protoToCondition(ItemRequest.PutItem putItem) {
-    if (!putItem.hasConditionExpression()) {
-      return Optional.empty();
-    }
-    Map<String, Object> params =
-        putItem.hasConditionParams() ? structToMap(putItem.getConditionParams()) : Map.of();
-    return Optional.of(Condition.of(putItem.getConditionExpression(), params));
+    return protoToCondition(
+        putItem.hasConditionExpression(),
+        putItem.getConditionExpression(),
+        putItem.hasConditionParams(),
+        putItem.getConditionParams());
   }
 
   public static Optional<Condition> protoToCondition(ItemRequest.UpdateItem updateItem) {
-    if (!updateItem.hasConditionExpression()) {
-      return Optional.empty();
-    }
-    Map<String, Object> params =
-        updateItem.hasConditionParams() ? structToMap(updateItem.getConditionParams()) : Map.of();
-    return Optional.of(Condition.of(updateItem.getConditionExpression(), params));
+    return protoToCondition(
+        updateItem.hasConditionExpression(),
+        updateItem.getConditionExpression(),
+        updateItem.hasConditionParams(),
+        updateItem.getConditionParams());
   }
 
   public static Optional<Condition> protoToCondition(ItemRequest.DeleteItem deleteItem) {
-    if (!deleteItem.hasConditionExpression()) {
+    return protoToCondition(
+        deleteItem.hasConditionExpression(),
+        deleteItem.getConditionExpression(),
+        deleteItem.hasConditionParams(),
+        deleteItem.getConditionParams());
+  }
+
+  private static Optional<Condition> protoToCondition(
+      boolean hasExpression, String expression, boolean hasParams, Struct params) {
+    if (!hasExpression) {
       return Optional.empty();
     }
-    Map<String, Object> params =
-        deleteItem.hasConditionParams() ? structToMap(deleteItem.getConditionParams()) : Map.of();
-    return Optional.of(Condition.of(deleteItem.getConditionExpression(), params));
+    return Optional.of(Condition.of(expression, hasParams ? structToMap(params) : Map.of()));
   }
 }

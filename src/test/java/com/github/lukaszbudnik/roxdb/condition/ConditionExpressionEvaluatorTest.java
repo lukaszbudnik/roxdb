@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -21,7 +22,7 @@ class ConditionExpressionEvaluatorTest {
   }
 
   @Test
-  void conditionRecordHandlesNullParametersAndDefensivelyCopies() {
+  void conditionRecordHandlesNullEmptyAndDefensiveCopy() {
     Map<String, Object> mutable = new HashMap<>();
     mutable.put("expected", "OPEN");
     mutable.put("deletedAt", null);
@@ -31,7 +32,8 @@ class ConditionExpressionEvaluatorTest {
     assertEquals("OPEN", condition.parameters().get("expected"));
     assertTrue(condition.parameters().containsKey("deletedAt"));
     assertNull(condition.parameters().get("deletedAt"));
-    assertEquals(Map.of(), Condition.of("item_exists()", null).parameters());
+    assertSame(Map.of(), Condition.of("item_exists()", null).parameters());
+    assertSame(Map.of(), Condition.of("item_exists()", Map.of()).parameters());
     assertThrows(NullPointerException.class, () -> Condition.of(null));
   }
 
@@ -85,6 +87,40 @@ class ConditionExpressionEvaluatorTest {
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status != 'LOCKED'"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("missing != 'LOCKED'"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("status != 'OPEN'"), item));
+
+    // Ordered comparisons against missing or explicit null attributes return false
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("missing < 10"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("missing <= 10"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("missing > 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("missing >= 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("deletedAt < 10"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("deletedAt <= 10"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("deletedAt > 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("deletedAt >= 0"), item));
+  }
+
+  @Test
+  void storedItemParamsAttributeCannotShadowEmptyOrOmittedConditionParams() {
+    Map<String, Object> attrs = new HashMap<>();
+    attrs.put("role", "admin");
+    attrs.put("params", Map.of("requiredRole", "admin"));
+    Item item = itemWith(attrs);
+
+    // Omitted and empty condition_params must bind `params` to empty map, NOT
+    // item.attributes.params
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(Condition.of("role == params.requiredRole"), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("role == params.requiredRole", Map.of()), item));
+    // Explicit bound param succeeds
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("role == params.requiredRole", Map.of("requiredRole", "admin")), item));
+    // Stored item attribute named "params" remains reachable explicitly via attr(...)
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("attr('params', 'requiredRole') == 'admin'"), item));
   }
 
   @Test
@@ -95,17 +131,24 @@ class ConditionExpressionEvaluatorTest {
                 "status", "OPEN", "retries", 3, "score", 4.5, "active", true, "label", "beta", "e",
                 10, "pi", 20));
 
-    // Equality & numeric type normalization (int vs double)
+    // Equality, double-quoted string literals, boolean equality & numeric normalization
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries = 3"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries == 3.0"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status == \"OPEN\""), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("active == true"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("active == false"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status <> 'CLOSED'"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status != 'CLOSED'"), item));
 
-    // Ordering
+    // Ordering positive, negative, and equality boundaries
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries < 4"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("retries < 3"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries <= 3"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("retries <= 2"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("retries > 3"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries > 2"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries >= 3"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("retries >= 4"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("label > 'alpha'"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("active > false"), item));
 
@@ -114,10 +157,14 @@ class ConditionExpressionEvaluatorTest {
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("retries < '4'"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("active < 2"), item));
 
-    // Logical AND / OR / NOT / ! precedence
+    // Logical AND / OR / NOT / ! precedence, negative cases, and prefix chaining
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("NOT status = 'LOCKED' AND retries < 5"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("NOT status = 'OPEN'"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("not true"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("!true"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("!!active"), item));
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("not status = 'CLOSED' and retries = 3"), item));
@@ -132,15 +179,24 @@ class ConditionExpressionEvaluatorTest {
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("true || missing.deep.field = 1"), item));
+    // Non-boolean dynamic attribute as root evaluates false safely
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("status"), item));
 
-    // Unary and infix +/- arithmetic
+    // Unary and infix +/- arithmetic and prefix chaining
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries + 2 == 5"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("retries - 1 == 2"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("+retries == 3"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("-retries == -3"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("--retries == 3"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("status + 1 == 1"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("status - 1 == 0"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("-status == 0"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("+status == 0"), item));
+
+    // BigDecimal exponent overflow in +/- returns false safely without throwing
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("1e2147483647 + 1e2147483647 == 1"), item));
 
     // Attributes named e / pi are NOT shadowed by math constants
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("e == 10 && pi == 20"), item));
@@ -148,19 +204,31 @@ class ConditionExpressionEvaluatorTest {
 
   @Test
   void caseSensitivityForTopLevelAndNestedAttributes() {
-    Item item = itemWith(Map.of("status", "lower", "Status", "UPPER"));
+    Item item =
+        itemWith(
+            Map.of(
+                "status", "lower",
+                "Status", "UPPER",
+                "nested", Map.of("key", "lowerNested", "Key", "upperNested")));
 
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status == 'lower'"), item));
     assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("Status == 'UPPER'"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("STATUS == 'lower'"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("nested.key == 'lowerNested' && nested.Key == 'upperNested'"), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(Condition.of("nested.KEY == 'lowerNested'"), item));
   }
 
   @Test
-  void nestedMapsListsEqualityAndSafeTraversal() {
+  void nestedMapsListsCompoundTraversalAndStructuralEquality() {
     Map<String, Object> address = Map.of("city", "Wejherowo", "zip", "84-200");
     Map<String, Object> itemMap = new HashMap<>();
+    itemMap.put("status", "OPEN");
     itemMap.put("profile", Map.of("address", address));
     itemMap.put("orders", List.of(Map.of("amount", 10.0), Map.of("amount", 25.0)));
+    itemMap.put("emptyOrders", List.of());
     itemMap.put("tags", Arrays.asList("gold", "vip"));
     itemMap.put("scalar", "text");
     itemMap.put("nullObj", null);
@@ -188,7 +256,38 @@ class ConditionExpressionEvaluatorTest {
         ConditionExpressionEvaluator.evaluate(
             Condition.of("attribute_not_exists(orders[5].amount)"), item));
 
-    // Structural equality for maps and lists via condition_params
+    // Regression tests: failed array/scalar traversals return UNDEFINED and never abort OR/NOT/!=
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("orders[5].amount == 10 OR status == 'OPEN'"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("emptyOrders[0].amount == 10 OR status == 'OPEN'"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("orders[-1].amount == 10 OR status == 'OPEN'"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of(
+                "orders[0].owner == params.worker OR item_not_exists()", Map.of("worker", "a")),
+            null));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("missing[0] == 1 OR item_not_exists()"), null));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("scalar.city == 'NYC' OR status == 'OPEN'"), item));
+    assertTrue(
+        ConditionExpressionEvaluator.evaluate(Condition.of("NOT (orders[5].amount == 10)"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("orders[5].amount != 10"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("scalar.city != 'NYC'"), item));
+    // Non-integer and overflowing array indices evaluate to UNDEFINED instead of
+    // truncating/wrapping
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("tags[0.9] == 'gold'"), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(Condition.of("tags[4294967296] == 'gold'"), item));
+
+    // Structural equality for maps and lists (including equal-size mismatches)
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of(
@@ -205,12 +304,57 @@ class ConditionExpressionEvaluatorTest {
             item));
     assertFalse(
         ConditionExpressionEvaluator.evaluate(
+            Condition.of(
+                "profile.address == params.other",
+                Map.of("other", Map.of("city", "Wejherowo", "postal", "84-200"))),
+            item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
             Condition.of("tags == params.other", Map.of("other", List.of("gold"))), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("tags == params.other", Map.of("other", List.of("gold", "silver"))),
+            item));
     assertFalse(
         ConditionExpressionEvaluator.evaluate(
             Condition.of(
                 "profile.address == params.other", Map.of("other", Map.of("city", "Wejherowo"))),
             item));
+  }
+
+  @Test
+  void nonFiniteDoublesAndUnsupportedJavaValuesNeverThrow() {
+    Map<String, Object> attrs = new HashMap<>();
+    attrs.put("status", "OPEN");
+    attrs.put("nanVal", Double.NaN);
+    attrs.put("infVal", Double.POSITIVE_INFINITY);
+    attrs.put("negInfVal", Double.NEGATIVE_INFINITY);
+    attrs.put("floatNan", Float.NaN);
+    attrs.put("unsupportedSet", Set.of("a", "b"));
+    Map<Object, Object> mapWithNullKey = new HashMap<>();
+    mapWithNullKey.put(null, "ignored");
+    mapWithNullKey.put("ok", "yes");
+    attrs.put("weirdMap", mapWithNullKey);
+    Item item = itemWith(attrs);
+
+    // Unreferenced non-finite/unsupported attributes do not break unrelated checks
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("item_exists()"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("status == 'OPEN'"), item));
+    // Referenced non-finite or unsupported attributes evaluate cleanly without throwing
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("nanVal == 1"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("infVal > 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("negInfVal < 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("floatNan == 0"), item));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("unsupportedSet == 'a'"), item));
+    assertTrue(ConditionExpressionEvaluator.evaluate(Condition.of("weirdMap.ok == 'yes'"), item));
+
+    // Non-finite condition_params values never throw NumberFormatException
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == params.x", Map.of("x", Double.NaN)), item));
+    assertFalse(
+        ConditionExpressionEvaluator.evaluate(
+            Condition.of("status == params.x", Map.of("x", Double.POSITIVE_INFINITY)), item));
   }
 
   @Test
@@ -252,7 +396,7 @@ class ConditionExpressionEvaluatorTest {
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("size(count) == 2"), item));
     assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("size(missing) == 0"), item));
 
-    // attr(...) for hyphenated keys, reserved keywords, and explicit null leaf
+    // attr(...) for hyphenated keys, reserved keywords, explicit null leaf, and null item
     assertTrue(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("attr('custom-key', 'and') == 'reserved-value'"), item));
@@ -271,6 +415,7 @@ class ConditionExpressionEvaluatorTest {
     assertFalse(
         ConditionExpressionEvaluator.evaluate(
             Condition.of("attribute_exists(attr('missing'))"), null));
+    assertFalse(ConditionExpressionEvaluator.evaluate(Condition.of("attr('x') == 'y'"), null));
   }
 
   @Test
@@ -291,7 +436,7 @@ class ConditionExpressionEvaluatorTest {
   }
 
   @Test
-  void validationRejectsParamsWithoutExpressionAndOversizedExpressions() {
+  void validationRejectsParamsWithoutExpressionOversizedAndTooDeepExpressions() {
     List<ValidationResult> orphanParams =
         ConditionExpressionEvaluator.validate(Optional.empty(), true);
     assertEquals(1, orphanParams.size());
@@ -304,6 +449,16 @@ class ConditionExpressionEvaluatorTest {
         ConditionExpressionEvaluator.validate(Optional.of(tooLong), false);
     assertEquals(1, lengthErrors.size());
     assertTrue(lengthErrors.get(0).errorMessage().contains("maximum length"));
+
+    // Exceeds MAX_RECURSION_DEPTH (64) via chained logical operators
+    StringBuilder deeplyNested = new StringBuilder("a == 1");
+    for (int i = 0; i < ConditionExpressionEvaluator.MAX_RECURSION_DEPTH + 5; i++) {
+      deeplyNested.append(" && a == 1");
+    }
+    List<ValidationResult> depthErrors =
+        ConditionExpressionEvaluator.validate(Optional.of(deeplyNested.toString()), false);
+    assertFalse(depthErrors.isEmpty());
+    assertTrue(depthErrors.get(0).errorMessage().contains("maximum nesting depth"));
   }
 
   @ParameterizedTest
@@ -315,6 +470,15 @@ class ConditionExpressionEvaluatorTest {
         "(status == 'OPEN'",
         "42",
         "'hello'",
+        "null",
+        "1 + 1",
+        "1 - 1",
+        "-5",
+        "+5",
+        "size(roles)",
+        "0x == 1",
+        "1e9999999999 == 1",
+        "1e-2147483649 == 1",
         "RANDOM() > 0",
         "STR_MATCHES(status, '.*')",
         "2 ^ 100 > 0",

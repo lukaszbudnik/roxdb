@@ -1,81 +1,91 @@
 package com.github.lukaszbudnik.roxdb.condition;
 
-import com.ezylang.evalex.EvaluationException;
 import com.ezylang.evalex.Expression;
 import com.ezylang.evalex.config.FunctionDictionaryIfc;
 import com.ezylang.evalex.config.MapBasedFunctionDictionary;
 import com.ezylang.evalex.data.EvaluationValue;
 import com.ezylang.evalex.functions.AbstractFunction;
 import com.ezylang.evalex.functions.FunctionParameter;
+import com.ezylang.evalex.parser.ASTNode;
 import com.ezylang.evalex.parser.Token;
 import java.math.BigDecimal;
 import java.util.Map;
+import java.util.function.Function;
 
 /** Sandboxed, deterministic function dictionary for condition expressions. */
 final class ConditionFunctions {
+  interface LazyPathFunction {
+    EvaluationValue evaluatePath(
+        ASTNode pathNode,
+        ItemEvaluationDataAccessor accessor,
+        Function<ASTNode, EvaluationValue> evaluator);
+  }
+
+  interface ContextFunction {
+    EvaluationValue evaluateWithContext(
+        ItemEvaluationDataAccessor accessor, EvaluationValue... parameterValues);
+  }
+
   private ConditionFunctions() {}
 
   @SuppressWarnings("unchecked")
   static FunctionDictionaryIfc dictionary() {
     return MapBasedFunctionDictionary.ofFunctions(
-        Map.entry("ITEM_EXISTS", new ItemExistsFunction()),
-        Map.entry("ITEM_NOT_EXISTS", new ItemNotExistsFunction()),
-        Map.entry("ATTRIBUTE_EXISTS", new AttributeExistsFunction()),
-        Map.entry("ATTRIBUTE_NOT_EXISTS", new AttributeNotExistsFunction()),
+        Map.entry("ITEM_EXISTS", new ItemExistenceFunction(false)),
+        Map.entry("ITEM_NOT_EXISTS", new ItemExistenceFunction(true)),
+        Map.entry("ATTRIBUTE_EXISTS", new PathExistenceFunction(false)),
+        Map.entry("ATTRIBUTE_NOT_EXISTS", new PathExistenceFunction(true)),
         Map.entry("BEGINS_WITH", new BeginsWithFunction()),
         Map.entry("CONTAINS", new ContainsFunction()),
         Map.entry("SIZE", new SizeFunction()),
         Map.entry("ATTR", new AttrFunction()));
   }
 
-  private static boolean pathExists(Expression expression, EvaluationValue lazyPath) {
-    ItemEvaluationDataAccessor accessor = (ItemEvaluationDataAccessor) expression.getDataAccessor();
-    if (!accessor.itemExists()) {
-      return false;
-    }
-    try {
-      EvaluationValue value = expression.evaluateSubtree(lazyPath.getExpressionNode());
-      return !ConditionValues.isUndefined(value);
-    } catch (EvaluationException e) {
-      return false;
-    }
-  }
+  private static final class ItemExistenceFunction extends AbstractFunction
+      implements ContextFunction {
+    private final boolean negate;
 
-  private static final class ItemExistsFunction extends AbstractFunction {
+    private ItemExistenceFunction(boolean negate) {
+      this.negate = negate;
+    }
+
+    @Override
+    public EvaluationValue evaluateWithContext(
+        ItemEvaluationDataAccessor accessor, EvaluationValue... parameterValues) {
+      return EvaluationValue.booleanValue(negate ? !accessor.itemExists() : accessor.itemExists());
+    }
+
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      ItemEvaluationDataAccessor accessor =
-          (ItemEvaluationDataAccessor) expression.getDataAccessor();
-      return EvaluationValue.booleanValue(accessor.itemExists());
-    }
-  }
-
-  private static final class ItemNotExistsFunction extends AbstractFunction {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      ItemEvaluationDataAccessor accessor =
-          (ItemEvaluationDataAccessor) expression.getDataAccessor();
-      return EvaluationValue.booleanValue(!accessor.itemExists());
+      return evaluateWithContext(
+          (ItemEvaluationDataAccessor) expression.getDataAccessor(), parameterValues);
     }
   }
 
   @FunctionParameter(name = "path", isLazy = true)
-  private static final class AttributeExistsFunction extends AbstractFunction {
-    @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      return EvaluationValue.booleanValue(pathExists(expression, parameterValues[0]));
-    }
-  }
+  private static final class PathExistenceFunction extends AbstractFunction
+      implements LazyPathFunction {
+    private final boolean negate;
 
-  @FunctionParameter(name = "path", isLazy = true)
-  private static final class AttributeNotExistsFunction extends AbstractFunction {
+    private PathExistenceFunction(boolean negate) {
+      this.negate = negate;
+    }
+
+    @Override
+    public EvaluationValue evaluatePath(
+        ASTNode pathNode,
+        ItemEvaluationDataAccessor accessor,
+        Function<ASTNode, EvaluationValue> evaluator) {
+      boolean exists =
+          accessor.itemExists() && !ConditionValues.isUndefined(evaluator.apply(pathNode));
+      return EvaluationValue.booleanValue(negate ? !exists : exists);
+    }
+
     @Override
     public EvaluationValue evaluate(
         Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      return EvaluationValue.booleanValue(!pathExists(expression, parameterValues[0]));
+      return EvaluationValue.booleanValue(negate);
     }
   }
 
@@ -137,12 +147,10 @@ final class ConditionFunctions {
   }
 
   @FunctionParameter(name = "segments", isVarArg = true)
-  private static final class AttrFunction extends AbstractFunction {
+  private static final class AttrFunction extends AbstractFunction implements ContextFunction {
     @Override
-    public EvaluationValue evaluate(
-        Expression expression, Token functionToken, EvaluationValue... parameterValues) {
-      ItemEvaluationDataAccessor accessor =
-          (ItemEvaluationDataAccessor) expression.getDataAccessor();
+    public EvaluationValue evaluateWithContext(
+        ItemEvaluationDataAccessor accessor, EvaluationValue... parameterValues) {
       if (!accessor.itemExists() || parameterValues.length == 0) {
         return EvaluationValue.UNDEFINED;
       }
@@ -160,7 +168,14 @@ final class ConditionFunctions {
         }
         current = map.get(segment);
       }
-      return EvaluationValue.of(current, expression.getConfiguration());
+      return ConditionValues.toEvaluationValue(current, accessor.configuration());
+    }
+
+    @Override
+    public EvaluationValue evaluate(
+        Expression expression, Token functionToken, EvaluationValue... parameterValues) {
+      return evaluateWithContext(
+          (ItemEvaluationDataAccessor) expression.getDataAccessor(), parameterValues);
     }
   }
 }

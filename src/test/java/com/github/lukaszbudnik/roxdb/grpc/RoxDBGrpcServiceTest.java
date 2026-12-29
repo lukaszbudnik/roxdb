@@ -1572,6 +1572,26 @@ class RoxDBGrpcServiceTest {
     assertErrors(
         processItems(invalidTxCondition), "bad-tx-cond", "Condition expression cannot be empty");
 
+    // Verify table -> key -> condition ordering and zero RoxDB interaction on validation error
+    ItemRequest multiErrorReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("multi-err")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("Default")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1")))
+                    .setConditionExpression("   "))
+            .build();
+    assertErrors(
+        processItems(multiErrorReq),
+        "multi-err",
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Condition expression cannot be empty");
+    verifyNoInteractions(roxDB);
+
     doThrow(
             new ConditionCheckFailedException(
                 "users",

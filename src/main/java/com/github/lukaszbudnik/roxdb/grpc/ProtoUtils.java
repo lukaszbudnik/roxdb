@@ -1,5 +1,6 @@
 package com.github.lukaszbudnik.roxdb.grpc;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
 import com.github.lukaszbudnik.roxdb.rocksdb.RangeBoundary;
 import com.github.lukaszbudnik.roxdb.rocksdb.RangeType;
 import com.github.lukaszbudnik.roxdb.rocksdb.SortKeyRange;
@@ -13,6 +14,7 @@ import com.google.protobuf.Value;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class ProtoUtils {
@@ -126,5 +128,37 @@ public class ProtoUtils {
       case INCLUSIVE -> RangeType.INCLUSIVE;
       default -> throw new IllegalArgumentException("Unsupported range type: " + type);
     };
+  }
+
+  public static Optional<Condition> protoToCondition(ItemRequest.PutItem putItem) {
+    return protoToCondition(
+        putItem.hasConditionExpression(),
+        putItem.getConditionExpression(),
+        putItem.hasConditionParams(),
+        putItem.getConditionParams());
+  }
+
+  public static Optional<Condition> protoToCondition(ItemRequest.UpdateItem updateItem) {
+    return protoToCondition(
+        updateItem.hasConditionExpression(),
+        updateItem.getConditionExpression(),
+        updateItem.hasConditionParams(),
+        updateItem.getConditionParams());
+  }
+
+  public static Optional<Condition> protoToCondition(ItemRequest.DeleteItem deleteItem) {
+    return protoToCondition(
+        deleteItem.hasConditionExpression(),
+        deleteItem.getConditionExpression(),
+        deleteItem.hasConditionParams(),
+        deleteItem.getConditionParams());
+  }
+
+  private static Optional<Condition> protoToCondition(
+      boolean hasExpression, String expression, boolean hasParams, Struct params) {
+    if (!hasExpression) {
+      return Optional.empty();
+    }
+    return Optional.of(Condition.of(expression, hasParams ? structToMap(params) : Map.of()));
   }
 }

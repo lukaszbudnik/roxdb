@@ -8,9 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -162,6 +166,60 @@ class TransactionContextTest {
         assertEquals(newAttributes, SerDeUtils.deserializeAttributes(stored));
       }
     }
+  }
+
+  @Test
+  void conditionalPutUpdateDeleteAcquireExclusiveLockCloseOptionsAndResolveCfOnce()
+      throws RocksDBException {
+    Map<String, Object> attrs = new HashMap<>();
+    attrs.put("status", "OPEN");
+    Item item = new Item(KEY, attrs);
+
+    // Conditional put on absent item succeeds with single CF lookup & closed ReadOptions
+    stubGetForUpdate(true, null);
+    context.put(TABLE, item, Condition.of("item_not_exists()"));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(roxDB, times(1)).getOrCreateColumnFamily(TABLE);
+    verify(transaction).put(eq(columnFamily), any(byte[].class), any(byte[].class));
+
+    // Conditional update fails when condition is unmet without mutating transaction
+    stubGetForUpdate(true, SerDeUtils.serializeAttributes(item));
+    assertThrows(
+        ConditionCheckFailedException.class,
+        () -> context.update(TABLE, item, Condition.of("status == 'CLOSED'")));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction, times(1)).put(eq(columnFamily), any(byte[].class), any(byte[].class));
+
+    // Conditional delete succeeds on matching item
+    context.delete(TABLE, KEY, Condition.of("status == 'OPEN'"));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction).delete(eq(columnFamily), any(byte[].class));
+
+    // Existence-only condition skips Kryo deserialization (succeeds even on non-Kryo raw bytes)
+    stubGetForUpdate(true, new byte[] {1, 2, 3});
+    context.delete(TABLE, KEY, Condition.of("item_exists()"));
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+    verify(transaction, times(2)).delete(eq(columnFamily), any(byte[].class));
+  }
+
+  @Test
+  void conditionalMethodsDelegateOnNullAndValidateBeforeTouchingStorage() throws RocksDBException {
+    Map<String, Object> attrs = new HashMap<>();
+    attrs.put("status", "OPEN");
+    Item item = new Item(KEY, attrs);
+
+    // Invalid condition fails before acquiring CF or touching transaction
+    assertThrows(
+        IllegalArgumentException.class, () -> context.put(TABLE, item, Condition.of("bad ==")));
+    verify(roxDB, never()).getOrCreateColumnFamily(TABLE);
+
+    // Null conditions delegate cleanly to unconditional methods
+    stubGetForUpdate(true, null);
+    context.put(TABLE, item, null);
+    context.update(TABLE, item, null);
+    context.delete(TABLE, KEY, null);
+    verify(transaction, times(2)).put(eq(columnFamily), any(byte[].class), any(byte[].class));
+    verify(transaction, times(1)).delete(eq(columnFamily), any(byte[].class));
   }
 
   private void assertReadOptionsOwnedDuringCallAndClosedAfter() {

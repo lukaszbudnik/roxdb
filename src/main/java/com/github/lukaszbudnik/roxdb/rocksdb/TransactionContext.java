@@ -1,7 +1,13 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator.CompiledExpression;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ReadOptions;
 import org.rocksdb.RocksDBException;
 import org.rocksdb.Transaction;
@@ -18,21 +24,109 @@ public class TransactionContext {
   }
 
   public void put(String tableName, Item item) throws RocksDBException {
-    byte[] key = SerDeUtils.serializeKey(item.key());
-    byte[] value = SerDeUtils.serializeAttributes(item);
-    transaction.put(roxDB.getOrCreateColumnFamily(tableName), key, value);
-    String storageKey = new String(key, java.nio.charset.StandardCharsets.UTF_8);
-    logger.debug("Transaction {} put: {}", transaction.getID(), storageKey);
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(item.key());
+    putRaw(cfHandle, keyBytes, item);
+  }
+
+  public void put(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      put(tableName, item);
+      return;
+    }
+    put(tableName, item, condition, ConditionExpressionEvaluator.compile(condition));
+  }
+
+  void put(String tableName, Item item, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(item.key());
+    Item existingItem = readForCondition(cfHandle, keyBytes, item.key(), compiled);
+    checkCondition(tableName, item.key(), condition, compiled, existingItem);
+    putRaw(cfHandle, keyBytes, item);
   }
 
   public void update(String tableName, Item item) throws RocksDBException {
+    update(tableName, item, null);
+  }
+
+  public void update(String tableName, Item item, Condition condition) throws RocksDBException {
+    CompiledExpression compiled =
+        condition == null ? null : ConditionExpressionEvaluator.compile(condition);
+    update(tableName, item, condition, compiled);
+  }
+
+  void update(String tableName, Item item, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
     // exclusive read: concurrent updates of the same item wait for each other instead of
     // upgrading shared locks, which can time out on the write
-    Item existingItem = read(tableName, item.key(), true);
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(item.key());
+    Item existingItem = readRaw(cfHandle, keyBytes, item.key(), true);
+    if (condition != null) {
+      checkCondition(tableName, item.key(), condition, compiled, existingItem);
+    }
+    mergeAndPut(cfHandle, keyBytes, item, existingItem);
+  }
 
+  public void delete(String tableName, Key key) throws RocksDBException {
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(key);
+    deleteRaw(cfHandle, keyBytes);
+  }
+
+  public void delete(String tableName, Key key, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      delete(tableName, key);
+      return;
+    }
+    delete(tableName, key, condition, ConditionExpressionEvaluator.compile(condition));
+  }
+
+  void delete(String tableName, Key key, Condition condition, CompiledExpression compiled)
+      throws RocksDBException {
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(key);
+    Item existingItem = readForCondition(cfHandle, keyBytes, key, compiled);
+    checkCondition(tableName, key, condition, compiled, existingItem);
+    deleteRaw(cfHandle, keyBytes);
+  }
+
+  // get operation
+  public Item get(String tableName, Key key) throws RocksDBException {
+    ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
+    byte[] keyBytes = SerDeUtils.serializeKey(key);
+    return readRaw(cfHandle, keyBytes, key, false);
+  }
+
+  private void putRaw(ColumnFamilyHandle cfHandle, byte[] keyBytes, Item item)
+      throws RocksDBException {
+    byte[] value = SerDeUtils.serializeAttributes(item);
+    transaction.put(cfHandle, keyBytes, value);
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+          "Transaction {} put: {}",
+          transaction.getID(),
+          new String(keyBytes, StandardCharsets.UTF_8));
+    }
+  }
+
+  private void deleteRaw(ColumnFamilyHandle cfHandle, byte[] keyBytes) throws RocksDBException {
+    transaction.delete(cfHandle, keyBytes);
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+          "Transaction {} delete: {}",
+          transaction.getID(),
+          new String(keyBytes, StandardCharsets.UTF_8));
+    }
+  }
+
+  private void mergeAndPut(
+      ColumnFamilyHandle cfHandle, byte[] keyBytes, Item item, Item existingItem)
+      throws RocksDBException {
     if (existingItem == null) {
       // If item doesn't exist, perform a put operation
-      put(tableName, item);
+      putRaw(cfHandle, keyBytes, item);
       return;
     }
 
@@ -43,40 +137,60 @@ public class TransactionContext {
     // Create new item with merged attributes
     Item updatedItem = new Item(item.key(), mergedAttributes);
 
-    put(tableName, updatedItem);
+    putRaw(cfHandle, keyBytes, updatedItem);
   }
 
-  public void delete(String tableName, Key key) throws RocksDBException {
-    byte[] keyBytes = SerDeUtils.serializeKey(key);
-    String storageKey = new String(keyBytes, java.nio.charset.StandardCharsets.UTF_8);
-    transaction.delete(roxDB.getOrCreateColumnFamily(tableName), keyBytes);
-    logger.debug("Transaction {} delete: {}", transaction.getID(), storageKey);
-  }
-
-  // get operation
-  public Item get(String tableName, Key key) throws RocksDBException {
-    return read(tableName, key, false);
-  }
-
-  private Item read(String tableName, Key key, boolean exclusive) throws RocksDBException {
-    byte[] keyBytes = SerDeUtils.serializeKey(key);
-    String storageKey = new String(keyBytes, java.nio.charset.StandardCharsets.UTF_8);
+  private Item readForCondition(
+      ColumnFamilyHandle cfHandle, byte[] keyBytes, Key key, CompiledExpression compiled)
+      throws RocksDBException {
+    if (compiled.needsItemAttributes()) {
+      return readRaw(cfHandle, keyBytes, key, true);
+    }
+    // Existence-only conditions (e.g. item_exists / item_not_exists) skip Kryo deserialization
     byte[] value;
     try (ReadOptions readOptions = new ReadOptions()) {
-      value =
-          transaction.getForUpdate(
-              readOptions, roxDB.getOrCreateColumnFamily(tableName), keyBytes, exclusive);
+      value = transaction.getForUpdate(readOptions, cfHandle, keyBytes, true);
+    }
+    return value == null ? null : new Item(key, Map.of());
+  }
+
+  private Item readRaw(ColumnFamilyHandle cfHandle, byte[] keyBytes, Key key, boolean exclusive)
+      throws RocksDBException {
+    byte[] value;
+    try (ReadOptions readOptions = new ReadOptions()) {
+      value = transaction.getForUpdate(readOptions, cfHandle, keyBytes, exclusive);
     }
 
     if (value == null) {
-      logger.debug("Transaction {} item not found: {}", transaction.getID(), storageKey);
+      if (logger.isDebugEnabled()) {
+        logger.debug(
+            "Transaction {} item not found: {}",
+            transaction.getID(),
+            new String(keyBytes, StandardCharsets.UTF_8));
+      }
       return null;
     }
 
     // Convert bytes to Map
     Map<String, Object> attributes = SerDeUtils.deserializeAttributes(value);
     Item item = new Item(key, attributes);
-    logger.debug("Transaction {} item found: {}", transaction.getID(), storageKey);
+    if (logger.isDebugEnabled()) {
+      logger.debug(
+          "Transaction {} item found: {}",
+          transaction.getID(),
+          new String(keyBytes, StandardCharsets.UTF_8));
+    }
     return item;
+  }
+
+  private static void checkCondition(
+      String tableName,
+      Key key,
+      Condition condition,
+      CompiledExpression compiled,
+      Item existingItem) {
+    if (!compiled.evaluate(condition.parameters(), existingItem)) {
+      throw new ConditionCheckFailedException(tableName, key, condition.expression());
+    }
   }
 }

@@ -12,6 +12,7 @@ mockito = "5.25.0"
 bouncycastle = "1.87"
 opentelemetry = "1.68.0"
 jackson = "2.23.0"
+evalex = "3.8.0"
 
 [libraries]
 rocksdb = { group = "org.rocksdb", name = "rocksdbjni", version.ref = "rocksdb" }
@@ -50,6 +51,7 @@ opentelemetry-exporter-otlp = { group = "io.opentelemetry", name = "opentelemetr
 opentelemetry-sdk-testing = { group = "io.opentelemetry", name = "opentelemetry-sdk-testing", version.ref = "opentelemetry" }
 
 jackson-dataformat-yaml = { group = "com.fasterxml.jackson.dataformat", name = "jackson-dataformat-yaml", version.ref = "jackson" }
+evalex = { group = "com.ezylang", name = "EvalEx", version.ref = "evalex" }
 
 [bundles]
 opentelemetry = [

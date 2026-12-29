@@ -33,11 +33,15 @@ message ItemRequest {
   message PutItem {
     string table = 1;
     Item item = 2;
+    optional string condition_expression = 3;
+    optional google.protobuf.Struct condition_params = 4;
   }
 
   message UpdateItem {
     string table = 1;
     Item item = 2;
+    optional string condition_expression = 3;
+    optional google.protobuf.Struct condition_params = 4;
   }
 
   message GetItem {
@@ -48,6 +52,8 @@ message ItemRequest {
   message DeleteItem {
     string table = 1;
     Key key = 2;
+    optional string condition_expression = 3;
+    optional google.protobuf.Struct condition_params = 4;
   }
 
   message Query {

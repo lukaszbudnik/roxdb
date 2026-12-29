@@ -47,6 +47,7 @@ dependencies {
 
     implementation(libs.bundles.opentelemetry)
     implementation(libs.jackson.dataformat.yaml)
+    implementation(libs.evalex)
 
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)

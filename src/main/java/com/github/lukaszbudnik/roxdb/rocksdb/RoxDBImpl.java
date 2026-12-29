@@ -1,5 +1,9 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator.CompiledExpression;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,6 +24,7 @@ public class RoxDBImpl implements RoxDB {
   private final Map<String, ColumnFamilyHandle> columnFamilies;
   private final DBOptions dbOptions;
   private final TransactionDBOptions transactionDbOptions;
+  private final WriteOptions transactionWriteOptions;
   // guards column family creation and close(); the database owns and closes its handles
   private final Object columnFamilyLock = new Object();
   private final Statistics statistics;
@@ -42,6 +47,7 @@ public class RoxDBImpl implements RoxDB {
             .setStatistics(statistics);
 
     this.transactionDbOptions = new TransactionDBOptions();
+    this.transactionWriteOptions = new WriteOptions();
 
     TransactionDB openedDb = null;
     try {
@@ -81,6 +87,7 @@ public class RoxDBImpl implements RoxDB {
       if (openedDb != null) {
         openedDb.close();
       }
+      transactionWriteOptions.close();
       transactionDbOptions.close();
       dbOptions.close();
       statistics.close();
@@ -149,6 +156,16 @@ public class RoxDBImpl implements RoxDB {
     logger.debug("Item put: {}", storageKey);
   }
 
+  @Override
+  public void putItem(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      putItem(tableName, item);
+      return;
+    }
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
+    executeTransaction(txCtx -> txCtx.put(tableName, item, condition, compiled));
+  }
+
   //  UpdateItem operation
   @Override
   public void updateItem(String tableName, Item item) throws RocksDBException {
@@ -168,6 +185,16 @@ public class RoxDBImpl implements RoxDB {
     Item updatedItem = new Item(item.key(), mergedAttributes);
 
     putItem(tableName, updatedItem);
+  }
+
+  @Override
+  public void updateItem(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      updateItem(tableName, item);
+      return;
+    }
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
+    executeTransaction(txCtx -> txCtx.update(tableName, item, condition, compiled));
   }
 
   // GetItem operation
@@ -300,20 +327,53 @@ public class RoxDBImpl implements RoxDB {
   }
 
   @Override
+  public void deleteItem(String tableName, Key key, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      deleteItem(tableName, key);
+      return;
+    }
+    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      if (!compiled.evaluate(condition.parameters(), null)) {
+        throw new ConditionCheckFailedException(tableName, key, condition.expression());
+      }
+      logger.debug("Table not found, conditional delete is a no-op: {}", tableName);
+      return;
+    }
+    executeTransaction(txCtx -> txCtx.delete(tableName, key, condition, compiled));
+  }
+
+  @Override
   public void executeTransaction(TransactionOperations transactionOperations)
       throws RocksDBException {
-    Transaction transaction = db.beginTransaction(new WriteOptions());
+    ensureOpen();
+    try (Transaction transaction = db.beginTransaction(transactionWriteOptions)) {
+      try {
+        logger.debug("Executing transaction: {}", transaction.getID());
+        transactionOperations.doInTransaction(new TransactionContext(this, transaction));
+        transaction.commit();
+        logger.debug("Transaction committed: {}", transaction.getID());
+      } catch (ConditionCheckFailedException e) {
+        rollbackQuietly(transaction, e);
+        logger.debug(
+            "Transaction {} rolled back due to failed condition: {}",
+            transaction.getID(),
+            e.getMessage());
+        throw e;
+      } catch (Exception e) {
+        rollbackQuietly(transaction, e);
+        logger.error("Transaction rolled back: {}", transaction.getID(), e);
+        throw e;
+      }
+    }
+  }
+
+  private void rollbackQuietly(Transaction transaction, Exception primary) {
     try {
-      logger.debug("Executing transaction: {}", transaction.getID());
-      transactionOperations.doInTransaction(new TransactionContext(this, transaction));
-      transaction.commit();
-      logger.debug("Transaction committed: {}", transaction.getID());
-    } catch (Exception e) {
       transaction.rollback();
-      logger.error("Transaction rolled back: {}", transaction.getID(), e);
-      throw e;
-    } finally {
-      transaction.close();
+    } catch (RocksDBException rollbackEx) {
+      primary.addSuppressed(rollbackEx);
     }
   }
 
@@ -330,6 +390,7 @@ public class RoxDBImpl implements RoxDB {
         // Closing the database also closes every column family handle it owns
         db.close();
       } finally {
+        transactionWriteOptions.close();
         transactionDbOptions.close();
         dbOptions.close();
         statistics.close();

@@ -6,6 +6,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import com.github.lukaszbudnik.roxdb.rocksdb.*;
 import com.github.lukaszbudnik.roxdb.v1.*;
 import com.github.lukaszbudnik.roxdb.v1.Item;
@@ -1430,6 +1432,221 @@ class RoxDBGrpcServiceTest {
 
   private static Key validKey() {
     return Key.newBuilder().setPartitionKey("pk1").setSortKey("sk1").build();
+  }
+
+  @Test
+  void conditionalOperationsDelegateAndValidateConditions() throws Exception {
+    Struct params =
+        Struct.newBuilder()
+            .putFields("expected", Value.newBuilder().setStringValue("OPEN").build())
+            .build();
+
+    // PutItem with condition
+    ItemRequest putReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("c-put")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("users")
+                    .setItem(validItem())
+                    .setConditionExpression("status == params.expected")
+                    .setConditionParams(params))
+            .build();
+    // UpdateItem with condition
+    ItemRequest updateReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("c-upd")
+            .setUpdateItem(
+                ItemRequest.UpdateItem.newBuilder()
+                    .setTable("users")
+                    .setItem(validItem())
+                    .setConditionExpression("item_exists()"))
+            .build();
+    // DeleteItem with condition
+    ItemRequest deleteReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("c-del")
+            .setDeleteItem(
+                ItemRequest.DeleteItem.newBuilder()
+                    .setTable("users")
+                    .setKey(validKey())
+                    .setConditionExpression("status == 'OLD'"))
+            .build();
+    // TransactWriteItems with conditions
+    ItemRequest txReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("c-tx")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder().setPut(putReq.getPutItem()))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setUpdate(updateReq.getUpdateItem()))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(deleteReq.getDeleteItem())))
+            .build();
+
+    TransactionContext txCtx = mock(TransactionContext.class);
+    doAnswer(
+            invocation -> {
+              TransactionOperations ops = invocation.getArgument(0);
+              ops.doInTransaction(txCtx);
+              return null;
+            })
+        .when(roxDB)
+        .executeTransaction(any(TransactionOperations.class));
+
+    List<ItemResponse> responses = processItems(putReq, updateReq, deleteReq, txReq);
+    assertEquals(4, responses.size());
+    assertTrue(responses.get(0).hasPutItemResponse());
+    assertTrue(responses.get(1).hasUpdateItemResponse());
+    assertTrue(responses.get(2).hasDeleteItemResponse());
+    assertTrue(responses.get(3).hasTransactWriteItemsResponse());
+
+    verify(roxDB)
+        .putItem(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Item.class),
+            eq(Condition.of("status == params.expected", Map.of("expected", "OPEN"))));
+    verify(roxDB)
+        .updateItem(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Item.class),
+            eq(Condition.of("item_exists()")));
+    verify(roxDB)
+        .deleteItem(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Key.class),
+            eq(Condition.of("status == 'OLD'")));
+    verify(txCtx)
+        .put(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Item.class),
+            eq(Condition.of("status == params.expected", Map.of("expected", "OPEN"))));
+    verify(txCtx)
+        .update(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Item.class),
+            eq(Condition.of("item_exists()")));
+    verify(txCtx)
+        .delete(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Key.class),
+            eq(Condition.of("status == 'OLD'")));
+  }
+
+  @Test
+  void orphanConditionParamsAndConditionCheckFailureReturnErrors() throws Exception {
+    Struct params =
+        Struct.newBuilder()
+            .putFields("expected", Value.newBuilder().setNumberValue(1.0).build())
+            .build();
+    ItemRequest orphanParamsReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("orphan-params")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("users")
+                    .setItem(validItem())
+                    .setConditionParams(params))
+            .build();
+    ItemRequest invalidTxCondition =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-tx-cond")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("users")
+                                    .setKey(validKey())
+                                    .setConditionExpression("   "))))
+            .build();
+    assertErrors(
+        processItems(orphanParamsReq),
+        "orphan-params",
+        "Condition parameters require a condition expression");
+    assertErrors(
+        processItems(invalidTxCondition), "bad-tx-cond", "Condition expression cannot be empty");
+
+    // Verify table -> key -> condition ordering and zero RoxDB interaction on validation error
+    ItemRequest multiErrorReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("multi-err")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("Default")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1")))
+                    .setConditionExpression("   "))
+            .build();
+    assertErrors(
+        processItems(multiErrorReq),
+        "multi-err",
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Condition expression cannot be empty");
+
+    // Verify multi-item TransactWriteItems reports table -> key -> condition errors in order
+    ItemRequest multiTxErrorReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("multi-tx-err")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.PutItem.newBuilder()
+                                    .setTable("Default")
+                                    .setItem(validItem())
+                                    .setConditionExpression("size(+)")))
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.DeleteItem.newBuilder()
+                                    .setTable("users")
+                                    .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk1"))
+                                    .setConditionExpression("   "))))
+            .build();
+    assertErrors(
+        processItems(multiTxErrorReq),
+        "multi-tx-err",
+        TABLE_RESERVED_MESSAGE,
+        "Partition key cannot be blank",
+        "Invalid condition expression: unexpected ')'",
+        "Condition expression cannot be empty");
+    verifyNoInteractions(roxDB);
+
+    doThrow(
+            new ConditionCheckFailedException(
+                "users",
+                new com.github.lukaszbudnik.roxdb.rocksdb.Key("pk1", "sk1"),
+                "item_exists()"))
+        .when(roxDB)
+        .deleteItem(
+            eq("users"),
+            any(com.github.lukaszbudnik.roxdb.rocksdb.Key.class),
+            eq(Condition.of("item_exists()")));
+    ItemRequest failingDelete =
+        ItemRequest.newBuilder()
+            .setCorrelationId("cond-fail")
+            .setDeleteItem(
+                ItemRequest.DeleteItem.newBuilder()
+                    .setTable("users")
+                    .setKey(validKey())
+                    .setConditionExpression("item_exists()"))
+            .build();
+    List<ItemResponse> responses = processItems(failingDelete);
+    assertEquals(1, responses.size());
+    assertEquals("cond-fail", responses.get(0).getCorrelationId());
+    assertTrue(responses.get(0).hasErrors());
+    assertEquals(
+        Status.Code.FAILED_PRECONDITION.value(),
+        responses.get(0).getErrors().getError(0).getCode());
   }
 
   // exactly one response for correlationId, carrying these messages in order, each with code 0

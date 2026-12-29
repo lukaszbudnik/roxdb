@@ -218,6 +218,138 @@ class RoxDBGrpcServiceRoundTripTest {
     assertTrue(columnFamilyNames().containsAll(List.of(storedNames)));
   }
 
+  @Test
+  void conditionalWritesKeepStreamOpenOnValidationAndPreconditionErrors() throws Exception {
+    Key key = Key.newBuilder().setPartitionKey("user123").setSortKey("doc").build();
+    Struct v1Attrs =
+        Struct.newBuilder()
+            .putFields("version", Value.newBuilder().setNumberValue(1.0).build())
+            .putFields("status", stringValue("OPEN"))
+            .build();
+    Struct v2Attrs =
+        Struct.newBuilder()
+            .putFields("version", Value.newBuilder().setNumberValue(2.0).build())
+            .build();
+    Struct expectedV1 =
+        Struct.newBuilder()
+            .putFields("expected", Value.newBuilder().setNumberValue(1.0).build())
+            .build();
+
+    List<ItemRequest> requests =
+        List.of(
+            // 0: invalid syntax returns Errors(code=0) and keeps stream open
+            ItemRequest.newBuilder()
+                .setCorrelationId("invalid-expr")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("docs")
+                        .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                        .setConditionExpression("version =="))
+                .build(),
+            // 1: valid conditional put (create if not exists)
+            ItemRequest.newBuilder()
+                .setCorrelationId("put-if-absent")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("docs")
+                        .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                        .setConditionExpression("item_not_exists()"))
+                .build(),
+            // 2: duplicate create fails with FAILED_PRECONDITION (code=9)
+            ItemRequest.newBuilder()
+                .setCorrelationId("put-duplicate")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("docs")
+                        .setItem(Item.newBuilder().setKey(key).setAttributes(v1Attrs))
+                        .setConditionExpression("item_not_exists()"))
+                .build(),
+            // 3: conditional update with params succeeds
+            ItemRequest.newBuilder()
+                .setCorrelationId("update-cas")
+                .setUpdateItem(
+                    ItemRequest.UpdateItem.newBuilder()
+                        .setTable("docs")
+                        .setItem(Item.newBuilder().setKey(key).setAttributes(v2Attrs))
+                        .setConditionExpression("version == params.expected && status == 'OPEN'")
+                        .setConditionParams(expectedV1))
+                .build(),
+            // 4: transaction fails condition and rolls back earlier write
+            ItemRequest.newBuilder()
+                .setCorrelationId("tx-rollback")
+                .setTransactWriteItems(
+                    ItemRequest.TransactWriteItems.newBuilder()
+                        .addItems(
+                            ItemRequest.TransactWriteItem.newBuilder()
+                                .setPut(
+                                    ItemRequest.PutItem.newBuilder()
+                                        .setTable("docs")
+                                        .setItem(
+                                            Item.newBuilder()
+                                                .setKey(
+                                                    Key.newBuilder()
+                                                        .setPartitionKey("user123")
+                                                        .setSortKey("other"))
+                                                .setAttributes(v1Attrs))))
+                        .addItems(
+                            ItemRequest.TransactWriteItem.newBuilder()
+                                .setDelete(
+                                    ItemRequest.DeleteItem.newBuilder()
+                                        .setTable("docs")
+                                        .setKey(key)
+                                        .setConditionExpression("status == 'CLOSED'"))))
+                .build(),
+            // 5: get original item shows version 2 preserved
+            ItemRequest.newBuilder()
+                .setCorrelationId("get-doc")
+                .setGetItem(ItemRequest.GetItem.newBuilder().setTable("docs").setKey(key))
+                .build(),
+            // 6: get rolled-back sibling item shows NOT_FOUND
+            ItemRequest.newBuilder()
+                .setCorrelationId("get-other")
+                .setGetItem(
+                    ItemRequest.GetItem.newBuilder()
+                        .setTable("docs")
+                        .setKey(Key.newBuilder().setPartitionKey("user123").setSortKey("other")))
+                .build(),
+            // 7: conditional delete succeeds
+            ItemRequest.newBuilder()
+                .setCorrelationId("delete-ok")
+                .setDeleteItem(
+                    ItemRequest.DeleteItem.newBuilder()
+                        .setTable("docs")
+                        .setKey(key)
+                        .setConditionExpression("version == 2 && status == 'OPEN'"))
+                .build());
+
+    List<ItemResponse> responses = processItems(requests);
+
+    assertEquals(8, responses.size());
+    assertTrue(responses.get(0).hasErrors());
+    assertEquals(0, responses.get(0).getErrors().getError(0).getCode());
+    assertTrue(responses.get(1).hasPutItemResponse());
+    assertTrue(responses.get(2).hasErrors());
+    assertEquals(
+        Status.Code.FAILED_PRECONDITION.value(),
+        responses.get(2).getErrors().getError(0).getCode());
+    assertTrue(responses.get(3).hasUpdateItemResponse());
+    assertTrue(responses.get(4).hasErrors());
+    assertEquals(
+        Status.Code.FAILED_PRECONDITION.value(),
+        responses.get(4).getErrors().getError(0).getCode());
+    assertEquals(
+        2.0,
+        responses
+            .get(5)
+            .getGetItemResponse()
+            .getItem()
+            .getAttributes()
+            .getFieldsOrThrow("version")
+            .getNumberValue());
+    assertTrue(responses.get(6).getGetItemResponse().hasItemNotFound());
+    assertTrue(responses.get(7).hasDeleteItemResponse());
+  }
+
   // sends the requests on one stream and returns the responses in arrival order
   private List<ItemResponse> processItems(List<ItemRequest> requests) throws Exception {
     List<ItemResponse> responses = new CopyOnWriteArrayList<>();

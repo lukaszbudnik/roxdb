@@ -1,5 +1,6 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
 import java.util.List;
 import java.util.Optional;
 import org.rocksdb.ColumnFamilyHandle;
@@ -15,7 +16,11 @@ public interface RoxDB extends AutoCloseable {
 
   void putItem(String tableName, Item item) throws RocksDBException;
 
+  void putItem(String tableName, Item item, Condition condition) throws RocksDBException;
+
   void updateItem(String tableName, Item item) throws RocksDBException;
+
+  void updateItem(String tableName, Item item, Condition condition) throws RocksDBException;
 
   Item getItem(String tableName, Key key) throws RocksDBException;
 
@@ -24,6 +29,8 @@ public interface RoxDB extends AutoCloseable {
       throws RocksDBException;
 
   void deleteItem(String tableName, Key key) throws RocksDBException;
+
+  void deleteItem(String tableName, Key key, Condition condition) throws RocksDBException;
 
   void executeTransaction(TransactionOperations transactionContext) throws RocksDBException;
 }

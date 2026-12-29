@@ -1,5 +1,8 @@
 package com.github.lukaszbudnik.roxdb.grpc;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
 import com.github.lukaszbudnik.roxdb.rocksdb.*;
 import com.github.lukaszbudnik.roxdb.v1.ItemRequest;
 import com.github.lukaszbudnik.roxdb.v1.ItemResponse;
@@ -45,6 +48,21 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
             executeOperation(itemRequest, responseBuilder);
           }
           responseObserver.onNext(responseBuilder.build());
+        } catch (ConditionCheckFailedException e) {
+          logger.debug("Conditional check failed: {}", e.getMessage());
+          ItemResponse errorResponse =
+              ItemResponse.newBuilder()
+                  .setCorrelationId(itemRequest.getCorrelationId())
+                  .setErrors(
+                      ItemResponse.Errors.newBuilder()
+                          .addError(
+                              ItemResponse.Error.newBuilder()
+                                  .setCode(Status.Code.FAILED_PRECONDITION.value())
+                                  .setMessage(e.getMessage())
+                                  .build())
+                          .build())
+                  .build();
+          responseObserver.onNext(errorResponse);
         } catch (Throwable t) {
           Status status = Status.INTERNAL.withDescription("Internal server error").withCause(t);
           Metadata metadata = new Metadata();
@@ -79,20 +97,26 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return switch (itemRequest.getOperationCase()) {
       case PUT_ITEM ->
           combine(
-              TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
-              validateSingleKey(itemRequest.getPutItem().getItem().getKey()));
+              combine(
+                  TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
+                  validateSingleKey(itemRequest.getPutItem().getItem().getKey())),
+              validateCondition(itemRequest.getPutItem()));
       case UPDATE_ITEM ->
           combine(
-              TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
-              validateSingleKey(itemRequest.getUpdateItem().getItem().getKey()));
+              combine(
+                  TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
+                  validateSingleKey(itemRequest.getUpdateItem().getItem().getKey())),
+              validateCondition(itemRequest.getUpdateItem()));
       case GET_ITEM ->
           combine(
               TableNameValidator.isValid(itemRequest.getGetItem().getTable()),
               validateSingleKey(itemRequest.getGetItem().getKey()));
       case DELETE_ITEM ->
           combine(
-              TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
-              validateSingleKey(itemRequest.getDeleteItem().getKey()));
+              combine(
+                  TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
+                  validateSingleKey(itemRequest.getDeleteItem().getKey())),
+              validateCondition(itemRequest.getDeleteItem()));
       case QUERY ->
           combine(
               TableNameValidator.isValid(itemRequest.getQuery().getTable()),
@@ -165,33 +189,64 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return validationResults;
   }
 
-  // one pass over the items: table errors come before key errors, each in item order
+  private List<ValidationResult> validateCondition(ItemRequest.PutItem putItem) {
+    Optional<String> expr =
+        putItem.hasConditionExpression()
+            ? Optional.of(putItem.getConditionExpression())
+            : Optional.empty();
+    return ConditionExpressionEvaluator.validate(expr, putItem.hasConditionParams());
+  }
+
+  private List<ValidationResult> validateCondition(ItemRequest.UpdateItem updateItem) {
+    Optional<String> expr =
+        updateItem.hasConditionExpression()
+            ? Optional.of(updateItem.getConditionExpression())
+            : Optional.empty();
+    return ConditionExpressionEvaluator.validate(expr, updateItem.hasConditionParams());
+  }
+
+  private List<ValidationResult> validateCondition(ItemRequest.DeleteItem deleteItem) {
+    Optional<String> expr =
+        deleteItem.hasConditionExpression()
+            ? Optional.of(deleteItem.getConditionExpression())
+            : Optional.empty();
+    return ConditionExpressionEvaluator.validate(expr, deleteItem.hasConditionParams());
+  }
+
+  // one pass over the items: table errors, then key errors, then condition errors, each in item
+  // order
   private List<ValidationResult> validateTransaction(
       ItemRequest.TransactWriteItems transactWriteItems) {
     List<ValidationResult> tableErrors = List.of();
     List<ValidationResult> keyErrors = List.of();
+    List<ValidationResult> conditionErrors = List.of();
     for (ItemRequest.TransactWriteItem item : transactWriteItems.getItemsList()) {
       String table;
       com.github.lukaszbudnik.roxdb.v1.Key key;
+      List<ValidationResult> itemConditionErrors;
       switch (item.getOperationCase()) {
         case PUT -> {
           table = item.getPut().getTable();
           key = item.getPut().getItem().getKey();
+          itemConditionErrors = validateCondition(item.getPut());
         }
         case UPDATE -> {
           table = item.getUpdate().getTable();
           key = item.getUpdate().getItem().getKey();
+          itemConditionErrors = validateCondition(item.getUpdate());
         }
         case DELETE -> {
           table = item.getDelete().getTable();
           key = item.getDelete().getKey();
+          itemConditionErrors = validateCondition(item.getDelete());
         }
         default -> throw new IllegalArgumentException("Invalid operation");
       }
       tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(table));
       keyErrors = appendErrors(keyErrors, KeyValidator.isValid(ProtoUtils.protoToModel(key)));
+      conditionErrors = appendErrors(conditionErrors, itemConditionErrors);
     }
-    return combine(tableErrors, keyErrors);
+    return combine(combine(tableErrors, keyErrors), conditionErrors);
   }
 
   // groups are immutable until their first error; then one buffer per group collects them in order
@@ -225,7 +280,12 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     Map<String, Object> attributes = ProtoUtils.structToMap(protoItem.getAttributes());
     var key = new Key(protoItem.getKey().getPartitionKey(), protoItem.getKey().getSortKey());
     var item = new Item(key, attributes);
-    roxDB.putItem(tableName, item);
+    Optional<Condition> condition = ProtoUtils.protoToCondition(putItem);
+    if (condition.isPresent()) {
+      roxDB.putItem(tableName, item, condition.get());
+    } else {
+      roxDB.putItem(tableName, item);
+    }
 
     responseBuilder.setPutItemResponse(
         ItemResponse.PutItemResponse.newBuilder().setKey(putItem.getItem().getKey()).build());
@@ -238,7 +298,12 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     Map<String, Object> attributes = ProtoUtils.structToMap(protoItem.getAttributes());
     var key = new Key(protoItem.getKey().getPartitionKey(), protoItem.getKey().getSortKey());
     var item = new Item(key, attributes);
-    roxDB.updateItem(tableName, item);
+    Optional<Condition> condition = ProtoUtils.protoToCondition(updateItem);
+    if (condition.isPresent()) {
+      roxDB.updateItem(tableName, item, condition.get());
+    } else {
+      roxDB.updateItem(tableName, item);
+    }
 
     responseBuilder.setUpdateItemResponse(
         ItemResponse.UpdateItemResponse.newBuilder().setKey(updateItem.getItem().getKey()).build());
@@ -267,7 +332,12 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       throws RocksDBException {
     String tableName = deleteItem.getTable();
     var key = new Key(deleteItem.getKey().getPartitionKey(), deleteItem.getKey().getSortKey());
-    roxDB.deleteItem(tableName, key);
+    Optional<Condition> condition = ProtoUtils.protoToCondition(deleteItem);
+    if (condition.isPresent()) {
+      roxDB.deleteItem(tableName, key, condition.get());
+    } else {
+      roxDB.deleteItem(tableName, key);
+    }
 
     responseBuilder.setDeleteItemResponse(
         ItemResponse.DeleteItemResponse.newBuilder().setKey(deleteItem.getKey()).build());
@@ -304,22 +374,36 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       for (ItemRequest.TransactWriteItem transactWriteItem : transactWriteItems.getItemsList()) {
         switch (transactWriteItem.getOperationCase()) {
           case PUT -> {
-            txCtx.put(
-                transactWriteItem.getPut().getTable(),
-                ProtoUtils.protoToModel(transactWriteItem.getPut().getItem()));
-            modifiedKeys.add(transactWriteItem.getPut().getItem().getKey());
+            var put = transactWriteItem.getPut();
+            Optional<Condition> condition = ProtoUtils.protoToCondition(put);
+            if (condition.isPresent()) {
+              txCtx.put(put.getTable(), ProtoUtils.protoToModel(put.getItem()), condition.get());
+            } else {
+              txCtx.put(put.getTable(), ProtoUtils.protoToModel(put.getItem()));
+            }
+            modifiedKeys.add(put.getItem().getKey());
           }
           case UPDATE -> {
-            txCtx.update(
-                transactWriteItem.getUpdate().getTable(),
-                ProtoUtils.protoToModel(transactWriteItem.getUpdate().getItem()));
-            modifiedKeys.add(transactWriteItem.getUpdate().getItem().getKey());
+            var update = transactWriteItem.getUpdate();
+            Optional<Condition> condition = ProtoUtils.protoToCondition(update);
+            if (condition.isPresent()) {
+              txCtx.update(
+                  update.getTable(), ProtoUtils.protoToModel(update.getItem()), condition.get());
+            } else {
+              txCtx.update(update.getTable(), ProtoUtils.protoToModel(update.getItem()));
+            }
+            modifiedKeys.add(update.getItem().getKey());
           }
           case DELETE -> {
-            txCtx.delete(
-                transactWriteItem.getDelete().getTable(),
-                ProtoUtils.protoToModel(transactWriteItem.getDelete().getKey()));
-            modifiedKeys.add(transactWriteItem.getDelete().getKey());
+            var delete = transactWriteItem.getDelete();
+            Optional<Condition> condition = ProtoUtils.protoToCondition(delete);
+            if (condition.isPresent()) {
+              txCtx.delete(
+                  delete.getTable(), ProtoUtils.protoToModel(delete.getKey()), condition.get());
+            } else {
+              txCtx.delete(delete.getTable(), ProtoUtils.protoToModel(delete.getKey()));
+            }
+            modifiedKeys.add(delete.getKey());
           }
         }
       }

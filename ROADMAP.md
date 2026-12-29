@@ -166,7 +166,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [ ] Forward & reverse pagination tests cover empty partitions, exact page-size boundaries, and inclusive/exclusive `SortKeyRange` combinations.
 - [ ] `DeleteByPartition` removes all items for `user#1` without affecting `user#10` or `user#2`.
 
-### 2.3 Condition expressions & atomic conditional writes ⬜
+### 2.3 Condition expressions & atomic conditional writes ✅ (2026-12-29)
 
 **Problem:** [README.md](README.md) calls out the lack of DynamoDB-style conditional writes under **Current Limitations**. Without server-side condition expressions evaluated atomically against the current stored item inside RocksDB `TransactionDB`, callers cannot implement optimistic concurrency control, idempotent create-if-not-exists (`PutItem`), guarded state transitions (`UpdateItem`), or safe conditional deletes (`DeleteItem` and `TransactWriteItems`) without external locking or lost-update races.
 
@@ -179,10 +179,10 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Validate condition expression syntax upfront (returning `ItemResponse.Errors` on malformed expressions) and return `ItemResponse.Errors` with `code = 9` (`FAILED_PRECONDITION`) when a condition check fails at execution time, keeping the `ProcessItems` bidirectional stream open.
 
 **Acceptance criteria:**
-- [ ] Unit tests cover condition expression parsing, validation errors, parameterized `params.<name>` bindings, nested map/list paths, missing/`null` attribute semantics, and all supported operators and functions (`item_exists`, `item_not_exists`, `attribute_exists`, `attribute_not_exists`, `begins_with`, `contains`, `size`, `attr`).
-- [ ] Multi-threaded concurrency tests prove N concurrent conditional writers (`PutItem` / `UpdateItem` / `DeleteItem`) on the same key serialize cleanly via `TransactionDB` with zero lost updates (e.g., 1 winner and N-1 `ConditionCheckFailedException` failures on create-if-not-exists or compare-and-swap version updates).
-- [ ] `TransactWriteItems` rolls back all operations in the transaction when any item's condition fails, and in-process gRPC `ProcessItems` tests verify `ItemResponse.Errors` (`code = 9` on failed conditions, `code = 0` on invalid syntax) while keeping the stream open for subsequent requests.
-- [ ] Unconditional `PutItem`, `UpdateItem`, `DeleteItem`, and `TransactWriteItems` requests remain 100% backward compatible, and [README.md](README.md) documents condition expression syntax, examples, and removes "conditional writes" from **Current Limitations**.
+- [x] Unit tests cover condition expression parsing, validation errors, parameterized `params.<name>` bindings, nested map/list paths, missing/`null` attribute semantics, and all supported operators and functions (`item_exists`, `item_not_exists`, `attribute_exists`, `attribute_not_exists`, `begins_with`, `contains`, `size`, `attr`).
+- [x] Multi-threaded concurrency tests prove N concurrent conditional writers (`PutItem` / `UpdateItem` / `DeleteItem`) on the same key serialize cleanly via `TransactionDB` with zero lost updates (e.g., 1 winner and N-1 `ConditionCheckFailedException` failures on create-if-not-exists or compare-and-swap version updates).
+- [x] `TransactWriteItems` rolls back all operations in the transaction when any item's condition fails, and in-process gRPC `ProcessItems` tests verify `ItemResponse.Errors` (`code = 9` on failed conditions, `code = 0` on invalid syntax) while keeping the stream open for subsequent requests.
+- [x] Unconditional `PutItem`, `UpdateItem`, `DeleteItem`, and `TransactWriteItems` requests remain 100% backward compatible, and [README.md](README.md) documents condition expression syntax, examples, and removes "conditional writes" from **Current Limitations**.
 
 ### 2.4 Attribute removal & batch operations ⬜
 

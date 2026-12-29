@@ -46,7 +46,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
-- **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, conditional writes, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
+- **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
 - **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (`Query` exclusive start boundary edge case, non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
 ## ⚖️ How it compares
@@ -244,6 +244,39 @@ EOM
 
 </details>
 
+<details>
+<summary>Conditional writes example (create-if-not-exists PutItem & optimistic-concurrency UpdateItem)</summary>
+
+```bash
+grpcurl -d @ -plaintext ${ROXDB_ENDPOINT} com.github.lukaszbudnik.roxdb.v1.RoxDB/ProcessItems << 'EOM'
+{
+  "correlation_id": "put-if-absent",
+  "put_item": {
+    "table": "users",
+    "condition_expression": "item_not_exists()",
+    "item": {
+      "key": { "partition_key": "user#456", "sort_key": "profile" },
+      "attributes": { "status": "OPEN", "version": 1 }
+    }
+  }
+}
+{
+  "correlation_id": "update-cas",
+  "update_item": {
+    "table": "users",
+    "condition_expression": "version == params.expected && status == 'OPEN'",
+    "condition_params": { "expected": 1 },
+    "item": {
+      "key": { "partition_key": "user#456", "sort_key": "profile" },
+      "attributes": { "version": 2, "owner": "alice" }
+    }
+  }
+}
+EOM
+```
+
+</details>
+
 ## 🧩 Core Concepts
 
 - **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. `PutItem`, `UpdateItem`, and `TransactWriteItems` create the column family of a table that does not exist yet. A `put`, `update`, or `delete` item of `TransactWriteItems` does so too. The Java engine's transactional `get` can also create a missing table, but gRPC clients cannot send a `get` item. Non-transactional `GetItem` and `Query` on a table that does not exist return not-found or an empty list. Non-transactional `DeleteItem` on such a table returns the requested key as usual, removes nothing, and creates no column family. A table name must be 3-255 characters from letters, digits, `_`, `.`, and `-`, and must not be `default` in any letter case (`Default` and `DEFAULT` are rejected too). Any other name makes the request return `ItemResponse.Errors`, and nothing is written. A column family already on disk with a name that breaks this rule is kept as is: it is never deleted or renamed, but requests for it return `ItemResponse.Errors`, so its items are not reachable over gRPC. Rolling back to the previous release makes them reachable again. See [ROADMAP.md](ROADMAP.md), item 1.2.
@@ -256,7 +289,13 @@ EOM
   - `DeleteItem`: deletes a single item by exact key.
   - `Query`: scans a `partition_key` in ascending `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Pass a positive `limit` (`limit: 0`, the proto3 default, currently returns 0 items — see [ROADMAP.md](ROADMAP.md), item 1.3).
   - `TransactWriteItems`: applies a list of `put`, `update`, and `delete` writes atomically across one or more tables via RocksDB `TransactionDB`, rolling back all writes on failure. A successful response lists the key of every `put`, `update`, and `delete` item in `modifiedKeys`, including deletes of items that did not exist.
-- **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key validation failures return `ItemResponse.Errors` on the stream; unexpected/storage errors currently close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata.
+- **Conditional Writes & Condition Expressions:** `PutItem`, `UpdateItem`, and `DeleteItem` (both standalone and inside `TransactWriteItems`) accept optional `condition_expression` (`string`) and optional `condition_params` (`google.protobuf.Struct`, exposed as `params.<name>`). Every conditional write runs atomically inside a RocksDB `TransactionDB` transaction using exclusive `getForUpdate` locking; a conditional `DeleteItem` against a non-existent table evaluates against a missing item without creating a column family.
+  - **Supported operators:** `=` / `==`, `!=` / `<>`, `<`, `<=`, `>`, `>=`, `AND` / `&&`, `OR` / `||`, `NOT` / `!`, parentheses, unary/infix `+` and `-`, plus string (`'...'` or `"..."`), number, boolean, and `null` literals.
+  - **Supported paths & functions:** case-sensitive top-level and nested paths (`profile.address.city`, `orders[0].amount`), `item_exists()`, `item_not_exists()`, `attribute_exists(path)`, `attribute_not_exists(path)`, `begins_with(path, prefix)`, `contains(path, operand)` (string substring or list element equality), `size(path)` (string length, list size, map size), and `attr("seg1", "seg2", ...)` for keys with hyphens or reserved words (`and`, `or`, `not`).
+  - **Null vs missing semantics:** Missing attributes evaluate to `undefined` (`attribute_not_exists(x)` is `true`, `x == null` is `false`, `x == x` is `false`, ordered comparisons return `false`), whereas explicit JSON `null` attributes satisfy `attribute_exists(x)` and `x == null`.
+  - **Error handling:** Malformed expressions (syntax errors, empty/oversized > 4096 chars, `condition_params` without an expression, literal arguments to `attribute_exists`/`attribute_not_exists`, or unsupported functions/operators) return `ItemResponse.Errors` with `code = 0`. When a valid condition evaluates to `false`, the write is rejected (and the entire `TransactWriteItems` transaction is rolled back) with `ItemResponse.Errors` carrying `code = 9` (`FAILED_PRECONDITION`). In both cases, the `ProcessItems` bidirectional stream remains open for subsequent requests.
+  - Powered by a sandboxed, deterministic [EvalEx](https://github.com/ezylang/EvalEx) (`3.8.0`, zero transitive runtime dependencies) configuration with no reflection, regex, or non-deterministic functions. See [ROADMAP.md](ROADMAP.md), item 2.3.
+- **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key, table-name, and condition validation failures return `ItemResponse.Errors` (`code = 0`) on the stream, and failed condition checks return `ItemResponse.Errors` (`code = 9`, `FAILED_PRECONDITION`); unexpected/storage errors currently close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata.
 
 ## ⚙️ Configuration
 

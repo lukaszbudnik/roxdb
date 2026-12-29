@@ -1,5 +1,8 @@
 package com.github.lukaszbudnik.roxdb.rocksdb;
 
+import com.github.lukaszbudnik.roxdb.condition.Condition;
+import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
+import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -149,6 +152,16 @@ public class RoxDBImpl implements RoxDB {
     logger.debug("Item put: {}", storageKey);
   }
 
+  @Override
+  public void putItem(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      putItem(tableName, item);
+      return;
+    }
+    TransactionContext.validateCondition(condition);
+    executeTransaction(txCtx -> txCtx.put(tableName, item, condition));
+  }
+
   //  UpdateItem operation
   @Override
   public void updateItem(String tableName, Item item) throws RocksDBException {
@@ -168,6 +181,16 @@ public class RoxDBImpl implements RoxDB {
     Item updatedItem = new Item(item.key(), mergedAttributes);
 
     putItem(tableName, updatedItem);
+  }
+
+  @Override
+  public void updateItem(String tableName, Item item, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      updateItem(tableName, item);
+      return;
+    }
+    TransactionContext.validateCondition(condition);
+    executeTransaction(txCtx -> txCtx.update(tableName, item, condition));
   }
 
   // GetItem operation
@@ -300,20 +323,45 @@ public class RoxDBImpl implements RoxDB {
   }
 
   @Override
+  public void deleteItem(String tableName, Key key, Condition condition) throws RocksDBException {
+    if (condition == null) {
+      deleteItem(tableName, key);
+      return;
+    }
+    TransactionContext.validateCondition(condition);
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      if (!ConditionExpressionEvaluator.evaluate(condition, null)) {
+        throw new ConditionCheckFailedException(tableName, key, condition.expression());
+      }
+      logger.debug("Table not found, conditional delete is a no-op: {}", tableName);
+      return;
+    }
+    executeTransaction(txCtx -> txCtx.delete(tableName, key, condition));
+  }
+
+  @Override
   public void executeTransaction(TransactionOperations transactionOperations)
       throws RocksDBException {
-    Transaction transaction = db.beginTransaction(new WriteOptions());
-    try {
-      logger.debug("Executing transaction: {}", transaction.getID());
-      transactionOperations.doInTransaction(new TransactionContext(this, transaction));
-      transaction.commit();
-      logger.debug("Transaction committed: {}", transaction.getID());
-    } catch (Exception e) {
-      transaction.rollback();
-      logger.error("Transaction rolled back: {}", transaction.getID(), e);
-      throw e;
-    } finally {
-      transaction.close();
+    try (WriteOptions writeOptions = new WriteOptions();
+        Transaction transaction = db.beginTransaction(writeOptions)) {
+      try {
+        logger.debug("Executing transaction: {}", transaction.getID());
+        transactionOperations.doInTransaction(new TransactionContext(this, transaction));
+        transaction.commit();
+        logger.debug("Transaction committed: {}", transaction.getID());
+      } catch (ConditionCheckFailedException e) {
+        transaction.rollback();
+        logger.debug(
+            "Transaction {} rolled back due to failed condition: {}",
+            transaction.getID(),
+            e.getMessage());
+        throw e;
+      } catch (Exception e) {
+        transaction.rollback();
+        logger.error("Transaction rolled back: {}", transaction.getID(), e);
+        throw e;
+      }
     }
   }
 

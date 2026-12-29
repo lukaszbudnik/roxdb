@@ -47,7 +47,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Several concurrency and edge-case bugs in the current implementation (non-atomic single-item `UpdateItem`, container `SIGTERM` handling) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
+- **Known bugs tracked openly:** Several edge cases in the current implementation (container `SIGTERM` handling, gRPC stream error isolation, health check compliance, and OTel shutdown lifecycle) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -284,7 +284,7 @@ EOM
 - **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects, lists). *(Downgrade note: releases before the fix for [ROADMAP.md](ROADMAP.md) item 1.1 cannot read items that contain lists. On such a release, every operation that reads a list item fails with `Status.INTERNAL`: `GetItem` and `UpdateItem` of that item, `update` of it in `TransactWriteItems`, and any `Query` that reaches it. Items without lists keep the same stored bytes, so older releases still read them. Downgrade is safe only if no list item was written. Otherwise, first delete those items with `DeleteItem`, which never reads the stored value, or rewrite them without lists. To recover from a downgrade that already fails, redeploy a release with the fix: it reads both old and new items.)*
 - **Operations ([roxdb.proto](src/main/proto/roxdb.proto)):**
   - `PutItem`: inserts or completely replaces the item at `(partition_key, sort_key)`.
-  - `UpdateItem`: merges provided attributes into the existing item, or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).
+  - `UpdateItem`: atomically merges provided attributes into the existing item inside a RocksDB `TransactionDB` transaction with exclusive locking (preventing lost updates under concurrency), or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).
   - `GetItem`: returns the `Item` or `ItemNotFound`.
   - `DeleteItem`: deletes a single item by exact key.
   - `Query`: scans a `partition_key` in ascending UTF-8 byte `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Omitting `limit` (or sending `limit: 0`) returns up to `ROXDB_QUERY_DEFAULT_LIMIT` items (`100` by default); positive limits above `ROXDB_QUERY_MAX_LIMIT` (`1000` by default) are capped at that maximum; negative limits return `ItemResponse.Errors` (`code = 0`). *(Behavioral note: releases before [ROADMAP.md](ROADMAP.md) item 1.3 returned 0 items when `limit` was `0` and did not cap large limits — set `ROXDB_QUERY_MAX_LIMIT` if your workload requests pages larger than `1000`.)*

@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.github.lukaszbudnik"
-version = "1.0-SNAPSHOT"
+version = providers.gradleProperty("version").orNull?.takeIf { it.isNotBlank() } ?: "1.0-SNAPSHOT"
 
 application {
     mainClass.set("com.github.lukaszbudnik.roxdb.application.Application")
@@ -21,7 +21,7 @@ repositories {
 val mockitoAgent = configurations.create("mockitoAgent")
 
 val os = System.getProperty("os.name").lowercase()
-val classifier = when {
+val classifier = providers.gradleProperty("rocksdbClassifier").orNull?.takeIf { it.isNotBlank() } ?: when {
     os.contains("mac") -> "osx"
     os.contains("win") -> "win64"
     else -> "linux64"

@@ -52,7 +52,7 @@ class ApplicationTest {
     assertEquals(
         HealthCheckResponse.ServingStatus.SERVING, application.getServer().getServiceStatus());
 
-    application.getServer().stop();
+    application.stopApplication();
 
     assertEquals(
         HealthCheckResponse.ServingStatus.NOT_SERVING, application.getServer().getServiceStatus());

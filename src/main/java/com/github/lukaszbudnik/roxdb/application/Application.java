@@ -7,6 +7,7 @@ import com.github.lukaszbudnik.roxdb.rocksdb.RoxDB;
 import com.github.lukaszbudnik.roxdb.rocksdb.RoxDBImpl;
 import com.google.common.base.Strings;
 import io.opentelemetry.api.metrics.Meter;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.metrics.export.MetricExporter;
 import java.io.IOException;
 import java.util.Map;
@@ -19,6 +20,7 @@ public class Application {
 
   private final RoxDBConfig config;
   private RoxDBServer server;
+  private ShutdownManager shutdownManager;
 
   public Application(Map<String, String> env) {
     EnvironmentConfigReader configReader = new EnvironmentConfigReader();
@@ -45,6 +47,7 @@ public class Application {
         new RoxDBImpl(config.dbPath(), config.queryDefaultLimit(), config.queryMaxLimit());
     this.server = new RoxDBServer(config, new RoxDBGrpcService(roxDB));
     MetricExporter metricExporter = null;
+    OpenTelemetrySdk openTelemetrySdk = null;
     if (!Strings.isNullOrEmpty(config.openTelemetryConfig())) {
       MetricsConfigReader metricsConfigReader = new MetricsConfigReader();
       MetricsConfig metricsConfig = metricsConfigReader.readConfig(config.openTelemetryConfig());
@@ -52,15 +55,23 @@ public class Application {
           new OtlpMetricsExporterFactory(metricsConfig);
       metricExporter = metricsExporterFactory.createMetricExporter();
       Meter meter = metricsExporterFactory.createMeter();
+      openTelemetrySdk = metricsExporterFactory.getOpenTelemetrySdk();
       RocksDBMetricsCollector metricsCollector =
           new RocksDBMetricsCollector(roxDB.getStatistics(), meter);
       MetricsConfigProcessor metricsConfigProcessor = new MetricsConfigProcessor(metricsConfig);
       metricsCollector.createTickerTypeMetrics(metricsConfigProcessor.getTickerTypes());
       metricsCollector.createHistogramTypeMetrics(metricsConfigProcessor.getHistogramTypes());
     }
-    ShutdownManager shutdownManager = new ShutdownManager(server, roxDB, metricExporter);
+    this.shutdownManager = new ShutdownManager(server, roxDB, metricExporter, openTelemetrySdk);
     server.start();
     shutdownManager.register();
+  }
+
+  void stopApplication() {
+    if (shutdownManager != null) {
+      shutdownManager.unregister();
+      shutdownManager.performShutdown();
+    }
   }
 
   void blockUntilShutdown() throws InterruptedException {

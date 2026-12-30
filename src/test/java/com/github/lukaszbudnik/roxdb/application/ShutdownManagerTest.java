@@ -88,4 +88,31 @@ public class ShutdownManagerTest {
     // Verify shutdown hook was registered
     verify(runtime).addShutdownHook(any(Thread.class));
   }
+
+  @Test
+  public void testOpenTelemetrySdkClosedOnShutdown() throws Exception {
+    io.opentelemetry.sdk.OpenTelemetrySdk mockSdk =
+        mock(io.opentelemetry.sdk.OpenTelemetrySdk.class);
+    ShutdownManager manager = new ShutdownManager(mockServer, mockRoxDB, metricExporter, mockSdk);
+
+    manager.performShutdown();
+
+    verify(mockServer).stop();
+    verify(mockRoxDB).close();
+    verify(mockSdk).close();
+    verify(metricExporter).shutdown();
+  }
+
+  @Test
+  public void testOpenTelemetrySdkCloseExceptionDoesNotSkipExporterShutdown() {
+    io.opentelemetry.sdk.OpenTelemetrySdk mockSdk =
+        mock(io.opentelemetry.sdk.OpenTelemetrySdk.class);
+    doThrow(new RuntimeException("sdk close failed")).when(mockSdk).close();
+    ShutdownManager manager = new ShutdownManager(mockServer, mockRoxDB, metricExporter, mockSdk);
+
+    manager.performShutdown();
+
+    verify(mockSdk).close();
+    verify(metricExporter).shutdown();
+  }
 }

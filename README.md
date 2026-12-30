@@ -9,7 +9,7 @@ RoxDB exposes core DynamoDB-style operations (`PutItem`, `UpdateItem`, `DeleteIt
 ```mermaid
 flowchart LR
     Client["gRPC Client (grpcurl / stub)"] -->|"TLS / mTLS (optional)<br/>ProcessItems bidi stream"| Server["RoxDBServer (:50051)"]
-    Server --> Service["RoxDBGrpcService<br/>HealthService · Reflection"]
+    Server --> Service["RoxDBGrpcService<br/>HealthStatusManager · Reflection"]
     Service --> Engine["RoxDBImpl<br/>RocksDB TransactionDB"]
     subgraph Storage["RocksDB on Disk"]
         CF1[("CF: users<br/>pk ␟ sk → attributes")]
@@ -47,7 +47,6 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
 - **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, `DeleteByPartition`, reverse `Query` scans, or attribute removal in `UpdateItem` (merge/upsert only).
-- **Known bugs tracked openly:** Remaining edge cases in the current implementation (gRPC stream error isolation, health check compliance, and OTel shutdown lifecycle) are documented in [ROADMAP.md](ROADMAP.md) (Phase 1, item 1.6) and ready for PRs.
 
 ## ⚖️ How it compares
 
@@ -94,7 +93,8 @@ export ROXDB_ENDPOINT=localhost:50051
 # Describe the service via gRPC Server Reflection
 grpcurl -plaintext ${ROXDB_ENDPOINT} describe com.github.lukaszbudnik.roxdb.v1.RoxDB
 
-# Check service health
+# Check service health (both "" and full service name are supported; Watch is also enabled)
+grpcurl -plaintext -d '{"service": ""}' ${ROXDB_ENDPOINT} grpc.health.v1.Health/Check
 grpcurl -plaintext -d '{"service": "com.github.lukaszbudnik.roxdb.v1.RoxDB"}' \
   ${ROXDB_ENDPOINT} grpc.health.v1.Health/Check
 ```
@@ -293,9 +293,9 @@ EOM
   - **Supported operators:** `=` / `==`, `!=` / `<>`, `<`, `<=`, `>`, `>=`, `AND` / `&&`, `OR` / `||`, `NOT` / `!`, parentheses, unary/infix `+` and `-`, plus string (`'...'` or `"..."`), number, boolean, and `null` literals.
   - **Supported paths & functions:** case-sensitive top-level and nested paths (`profile.address.city`, `orders[0].amount`), `item_exists()`, `item_not_exists()`, `attribute_exists(path)`, `attribute_not_exists(path)`, `begins_with(path, prefix)`, `contains(path, operand)` (string substring or list element equality), `size(path)` (string length, list size, map size), and `attr("seg1", "seg2", ...)` for keys with hyphens or reserved words (`and`, `or`, `not`).
   - **Null vs missing semantics:** Missing attributes evaluate to `undefined` (`attribute_not_exists(x)` is `true`, `x == null` is `false`, `x == x` is `false`, ordered comparisons return `false`), whereas explicit JSON `null` attributes satisfy `attribute_exists(x)` and `x == null`.
-  - **Error handling:** Malformed expressions (syntax errors, empty/oversized > 4096 chars, `condition_params` without an expression, literal arguments to `attribute_exists`/`attribute_not_exists`, or unsupported functions/operators) return `ItemResponse.Errors` with `code = 0`. When a valid condition evaluates to `false`, the write is rejected (and the entire `TransactWriteItems` transaction is rolled back) with `ItemResponse.Errors` carrying `code = 9` (`FAILED_PRECONDITION`). In both cases, the `ProcessItems` bidirectional stream remains open for subsequent requests.
+  - **Error handling:** Malformed expressions (syntax errors, empty/oversized > 4096 chars, `condition_params` without an expression, literal arguments to `attribute_exists`/`attribute_not_exists`, or unsupported functions/operators) return `ItemResponse.Errors` with `code = 3` (`INVALID_ARGUMENT`). When a valid condition evaluates to `false`, the write is rejected (and the entire `TransactWriteItems` transaction is rolled back) with `ItemResponse.Errors` carrying `code = 9` (`FAILED_PRECONDITION`). In both cases, the `ProcessItems` bidirectional stream remains open for subsequent requests.
   - Powered by a sandboxed, deterministic [EvalEx](https://github.com/ezylang/EvalEx) (`3.8.0`, zero transitive runtime dependencies) configuration with no reflection, regex, or non-deterministic functions. See [ROADMAP.md](ROADMAP.md), item 2.3.
-- **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key, table-name, and condition validation failures return `ItemResponse.Errors` (`code = 0`) on the stream, and failed condition checks return `ItemResponse.Errors` (`code = 9`, `FAILED_PRECONDITION`); unexpected/storage errors currently close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata.
+- **Stream Multiplexing & Errors:** Each `ItemRequest` carries a `correlation_id` echoed back in the matching `ItemResponse`. Key, table-name, condition-syntax, missing-operation, and malformed-request validation failures return `ItemResponse.Errors` (`code = 3`, `INVALID_ARGUMENT`) without closing the stream, and failed condition checks return `ItemResponse.Errors` (`code = 9`, `FAILED_PRECONDITION`). Unexpected/storage errors close the stream with gRPC `Status.INTERNAL` and `correlationId` / `exception` trailing metadata. *(Compatibility note: releases before [ROADMAP.md](ROADMAP.md) item 1.6 left `ItemResponse.Error.code` unset/`0` on validation errors and closed the stream on unset `oneof` operations.)*
 
 ## ⚙️ Configuration
 
@@ -334,7 +334,7 @@ export ROXDB_OPENTELEMETRY_CONFIG=/etc/roxdb/otel-config.yaml
 
 ### OpenTelemetry YAML Schema
 
-When `ROXDB_OPENTELEMETRY_CONFIG` is set, it must point to a YAML file with the following fields (keep both `tickers` and `histograms` lists present, e.g. `[]` if unused — see [ROADMAP.md](ROADMAP.md), item 1.6):
+When `ROXDB_OPENTELEMETRY_CONFIG` is set, it must point to a YAML file with the following fields (`tickers` and `histograms` are optional and default to empty lists; unrecognized names log a warning):
 
 ```yaml
 # gRPC OTLP endpoint for sending metrics

@@ -11,6 +11,7 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.rocksdb.RocksDBException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,9 +27,13 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
   @Override
   public StreamObserver<ItemRequest> processItems(StreamObserver<ItemResponse> responseObserver) {
     return new StreamObserver<ItemRequest>() {
+      private final AtomicBoolean terminated = new AtomicBoolean(false);
+
       @Override
       public void onNext(ItemRequest itemRequest) {
-
+        if (terminated.get()) {
+          return;
+        }
         try {
           ItemResponse.Builder responseBuilder =
               ItemResponse.newBuilder().setCorrelationId(itemRequest.getCorrelationId());
@@ -40,57 +45,75 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
             List<ItemResponse.Error> errors =
                 validationResults.stream()
                     .filter(vr -> !vr.valid())
-                    .map(
-                        vr -> ItemResponse.Error.newBuilder().setMessage(vr.errorMessage()).build())
+                    .map(vr ->
+                        ItemResponse.Error.newBuilder()
+                            .setCode(Status.Code.INVALID_ARGUMENT.value())
+                            .setMessage(vr.errorMessage())
+                            .build())
                     .toList();
             responseBuilder.setErrors(ItemResponse.Errors.newBuilder().addAllError(errors).build());
           } else {
             executeOperation(itemRequest, responseBuilder);
           }
           responseObserver.onNext(responseBuilder.build());
+        } catch (IllegalArgumentException e) {
+          logger.debug("Invalid client request: {}", e.getMessage());
+          responseObserver.onNext(
+              buildErrorResponse(
+                  itemRequest.getCorrelationId(),
+                  Status.Code.INVALID_ARGUMENT.value(),
+                  e.getMessage() != null ? e.getMessage() : "Invalid request"));
         } catch (ConditionCheckFailedException e) {
           logger.debug("Conditional check failed: {}", e.getMessage());
-          ItemResponse errorResponse =
-              ItemResponse.newBuilder()
-                  .setCorrelationId(itemRequest.getCorrelationId())
-                  .setErrors(
-                      ItemResponse.Errors.newBuilder()
-                          .addError(
-                              ItemResponse.Error.newBuilder()
-                                  .setCode(Status.Code.FAILED_PRECONDITION.value())
-                                  .setMessage(e.getMessage())
-                                  .build())
-                          .build())
-                  .build();
-          responseObserver.onNext(errorResponse);
+          responseObserver.onNext(
+              buildErrorResponse(
+                  itemRequest.getCorrelationId(),
+                  Status.Code.FAILED_PRECONDITION.value(),
+                  e.getMessage()));
         } catch (Throwable t) {
-          Status status = Status.INTERNAL.withDescription("Internal server error").withCause(t);
-          Metadata metadata = new Metadata();
-          metadata.put(
-              Metadata.Key.of("correlationId", Metadata.ASCII_STRING_MARSHALLER),
-              itemRequest.getCorrelationId());
-          metadata.put(
-              Metadata.Key.of("exception", Metadata.ASCII_STRING_MARSHALLER),
-              t.getClass().getName());
-          onError(status, metadata);
+          if (terminated.compareAndSet(false, true)) {
+            Status status = Status.INTERNAL.withDescription("Internal server error").withCause(t);
+            Metadata metadata = new Metadata();
+            metadata.put(
+                Metadata.Key.of("correlationId", Metadata.ASCII_STRING_MARSHALLER),
+                itemRequest.getCorrelationId());
+            metadata.put(
+                Metadata.Key.of("exception", Metadata.ASCII_STRING_MARSHALLER),
+                t.getClass().getName());
+            logger.error("Error processing item request", t);
+            responseObserver.onError(status.asException(metadata));
+          }
         }
       }
 
       @Override
       public void onError(Throwable t) {
-        onError(Status.INTERNAL.withDescription("Internal server error"), null);
-      }
-
-      private void onError(Status status, Metadata metadata) {
-        logger.error("Error processing item request", status.getCause());
-        responseObserver.onError(status.asException(metadata));
+        terminated.set(true);
+        Status clientStatus = Status.fromThrowable(t);
+        if (clientStatus.getCode() == Status.Code.CANCELLED) {
+          logger.debug("ProcessItems stream cancelled by client", t);
+        } else {
+          logger.warn("ProcessItems client stream error: {}", clientStatus, t);
+        }
       }
 
       @Override
       public void onCompleted() {
-        responseObserver.onCompleted();
+        if (terminated.compareAndSet(false, true)) {
+          responseObserver.onCompleted();
+        }
       }
     };
+  }
+
+  private static ItemResponse buildErrorResponse(String correlationId, int code, String message) {
+    return ItemResponse.newBuilder()
+        .setCorrelationId(correlationId)
+        .setErrors(
+            ItemResponse.Errors.newBuilder()
+                .addError(ItemResponse.Error.newBuilder().setCode(code).setMessage(message).build())
+                .build())
+        .build();
   }
 
   private List<ValidationResult> validateRequest(ItemRequest itemRequest) {
@@ -120,7 +143,7 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               validateQueryKeys(itemRequest.getQuery()),
               validateQueryLimit(itemRequest.getQuery()));
       case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
-      default -> throw new IllegalArgumentException("Operation not set");
+      default -> List.of(new ValidationResult(false, "Operation not set"));
     };
   }
 
@@ -232,10 +255,11 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     return ConditionExpressionEvaluator.validate(expr, hasParams);
   }
 
-  // one pass over the items: table errors, then key errors, then condition errors, each in item
-  // order
+  // one pass over the items: operation errors, table errors, key errors, then condition errors,
+  // each in item order
   private List<ValidationResult> validateTransaction(
       ItemRequest.TransactWriteItems transactWriteItems) {
+    List<ValidationResult> operationErrors = List.of();
     List<ValidationResult> tableErrors = List.of();
     List<ValidationResult> keyErrors = List.of();
     List<ValidationResult> conditionErrors = List.of();
@@ -259,13 +283,18 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           key = item.getDelete().getKey();
           itemConditionErrors = validateCondition(item.getDelete());
         }
-        default -> throw new IllegalArgumentException("Invalid operation");
+        default -> {
+          operationErrors =
+              appendErrors(
+                  operationErrors, List.of(new ValidationResult(false, "Invalid operation")));
+          continue;
+        }
       }
       tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(table));
       keyErrors = appendErrors(keyErrors, KeyValidator.isValid(ProtoUtils.protoToModel(key)));
       conditionErrors = appendErrors(conditionErrors, itemConditionErrors);
     }
-    return combine(tableErrors, keyErrors, conditionErrors);
+    return combine(operationErrors, tableErrors, keyErrors, conditionErrors);
   }
 
   // groups are immutable until their first error; then one buffer per group collects them in order

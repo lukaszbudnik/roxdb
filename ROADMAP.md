@@ -118,7 +118,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] Passing `-e JAVA_OPTS="-Xmx256m"` takes effect in the running JVM.
 - [x] Local `docker build` + `docker run` works on macOS (Apple Silicon), Linux, and Windows.
 
-### 1.6 gRPC stream error isolation, health check compliance & OTel lifecycle ⬜
+### 1.6 gRPC stream error isolation, health check compliance & OTel lifecycle ✅ (2026-12-30)
 
 **Problem:** Several server and observability edge cases:
 - In [RoxDBGrpcService.java](src/main/java/com/github/lukaszbudnik/roxdb/grpc/RoxDBGrpcService.java), missing `oneof` operations throw `IllegalArgumentException`, tearing down the entire bidirectional stream with `Status.INTERNAL` instead of returning an `ItemResponse.Errors` message; client `onError(Throwable)` calls `responseObserver.onError()` back on an already-failed stream; `ItemResponse.Error.code` is never populated.
@@ -131,9 +131,9 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Null-guard `tickers`/`histograms` and log warnings for unrecognized names in `MetricsConfigProcessor`; close `OpenTelemetrySdk` cleanly in `ShutdownManager`; use `meter.batchCallback(...)` in `RocksDBMetricsCollector` so each histogram makes 1 JNI call per scrape.
 
 **Acceptance criteria:**
-- [ ] A malformed request on `ProcessItems` returns `ItemResponse.Errors` (with non-zero error code) and keeps the stream open for subsequent valid requests.
-- [ ] `grpc.health.v1.Health/Check` with `{"service": ""}` returns `SERVING` and `Health/Watch` works.
-- [ ] YAML metrics config with omitted `tickers` or `histograms` loads without NPE, logs warnings on typos, and shuts down cleanly without leaked threads.
+- [x] A malformed request on `ProcessItems` returns `ItemResponse.Errors` (with non-zero error code) and keeps the stream open for subsequent valid requests.
+- [x] `grpc.health.v1.Health/Check` with `{"service": ""}` returns `SERVING` and `Health/Watch` works.
+- [x] YAML metrics config with omitted `tickers` or `histograms` loads without NPE, logs warnings on typos, and shuts down cleanly without leaked threads.
 
 ---
 

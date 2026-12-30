@@ -153,7 +153,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [ ] Existing `ProcessItems` streaming tests pass unchanged.
 - [ ] README Quick Start updated with concise unary examples alongside streaming.
 
-### 2.2 Query enhancements: pagination cursor, reverse scan & `DeleteByPartition` ⬜
+### 2.2 Query enhancements: pagination cursor, reverse scan & `DeleteByPartition` ✅ (2026-12-30)
 
 **Problem:** `Query` only scans ascending, gives callers no `has_more` / `last_evaluated_key` signal for pagination, and there is no way to delete all items in a partition without querying and deleting item-by-item (previously listed in README Future Work).
 
@@ -163,8 +163,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Add `DeleteByPartition` (both in `RoxDB` and gRPC) backed by RocksDB `deleteRange()` over `[partitionKey + SEP, partitionKey + (char)(SEP + 1))` (or exact UTF-8 upper bound) so deleting large partitions is fast and does not touch sibling partitions.
 
 **Acceptance criteria:**
-- [ ] Forward & reverse pagination tests cover empty partitions, exact page-size boundaries, and inclusive/exclusive `SortKeyRange` combinations.
-- [ ] `DeleteByPartition` removes all items for `user#1` without affecting `user#10` or `user#2`.
+- [x] Forward & reverse pagination tests cover empty partitions, exact page-size boundaries, and inclusive/exclusive `SortKeyRange` combinations.
+- [x] `DeleteByPartition` removes all items for `user#1` without affecting `user#10` or `user#2`.
 
 ### 2.3 Condition expressions & atomic conditional writes ✅ (2026-12-29)
 

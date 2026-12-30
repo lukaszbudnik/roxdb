@@ -28,6 +28,7 @@ message ItemRequest {
     DeleteItem delete_item = 6;
     Query query = 7;
     TransactWriteItems transact_write_items = 8;  // New operation
+    DeleteByPartition delete_by_partition = 9;
   }
 
   message PutItem {
@@ -61,6 +62,12 @@ message ItemRequest {
     string partition_key = 2;
     int32 limit = 3;
     optional SortKeyRange sort_key_range = 4;
+    optional bool reverse = 5;
+  }
+
+  message DeleteByPartition {
+    string table = 1;
+    string partition_key = 2;
   }
 
   enum RangeType {
@@ -101,6 +108,7 @@ message ItemResponse {
     DeleteItemResponse delete_item_response = 6;
     QueryResponse query_response = 7;
     TransactWriteItemsResponse transact_write_items_response = 8;
+    DeleteByPartitionResponse delete_by_partition_response = 9;
   }
 
   message Errors {
@@ -128,10 +136,15 @@ message ItemResponse {
     oneof result {
       ItemsQueryResult items_query_result = 1;
     }
+    optional Key last_evaluated_key = 2;
 
     message ItemsQueryResult {
       repeated Item items = 1;
     }
+  }
+
+  message DeleteByPartitionResponse {
+    string partition_key = 1;
   }
 
   message PutItemResponse {

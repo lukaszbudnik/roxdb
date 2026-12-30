@@ -263,10 +263,22 @@ public class RoxDBImpl implements RoxDB {
     return item;
   }
 
-  // Query operation
+  // Query operation (forward scan returning items only)
   @Override
   public List<Item> query(
       String tableName, String partitionKey, int limit, Optional<SortKeyRange> sortKeyRange)
+      throws RocksDBException {
+    return query(tableName, partitionKey, limit, sortKeyRange, false).items();
+  }
+
+  // Query operation with optional reverse scan and 1-item peek for lastEvaluatedKey cursor
+  @Override
+  public QueryResult query(
+      String tableName,
+      String partitionKey,
+      int limit,
+      Optional<SortKeyRange> sortKeyRange,
+      boolean reverse)
       throws RocksDBException {
     ensureOpen();
     if (limit < 0) {
@@ -278,7 +290,7 @@ public class RoxDBImpl implements RoxDB {
     Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
     if (columnFamily.isEmpty()) {
       logger.debug("Table not found: {}", tableName);
-      return results;
+      return new QueryResult(results, Optional.empty());
     }
     ColumnFamilyHandle cfHandle = columnFamily.get();
 
@@ -287,62 +299,118 @@ public class RoxDBImpl implements RoxDB {
     Optional<RangeBoundary> endSortKey = range.flatMap(SortKeyRange::end);
 
     String partitionPrefix = partitionKey + PARTITION_SORT_KEY_SEPARATOR;
-    String seekKey = startSortKey.map(b -> partitionPrefix + b.value()).orElse(partitionPrefix);
-    byte[] seekKeyBytes = seekKey.getBytes(StandardCharsets.UTF_8);
+    byte[] partitionPrefixBytes = partitionPrefix.getBytes(StandardCharsets.UTF_8);
+    byte[] partitionUpperBoundBytes =
+        (partitionKey + (char) (PARTITION_SORT_KEY_SEPARATOR + 1)).getBytes(StandardCharsets.UTF_8);
+    byte[] startKeyBytes =
+        startSortKey
+            .map(b -> (partitionPrefix + b.value()).getBytes(StandardCharsets.UTF_8))
+            .orElse(null);
     byte[] endKeyBytes =
         endSortKey
             .map(b -> (partitionPrefix + b.value()).getBytes(StandardCharsets.UTF_8))
             .orElse(null);
 
-    // Create RocksDB iterator
-    try (RocksIterator iterator = db.newIterator(cfHandle)) {
-      iterator.seek(seekKeyBytes);
+    // Short-circuit inverted or empty single-point ranges before allocating a native iterator
+    if (startKeyBytes != null && endKeyBytes != null) {
+      int rangeCmp = Arrays.compareUnsigned(startKeyBytes, endKeyBytes);
+      if (rangeCmp > 0
+          || (rangeCmp == 0
+              && (startSortKey.get().type() == RangeType.EXCLUSIVE
+                  || endSortKey.get().type() == RangeType.EXCLUSIVE))) {
+        return new QueryResult(results, Optional.empty());
+      }
+    }
 
-      // Advance past the start boundary only when valid and matching the exact exclusive key
-      if (iterator.isValid()
-          && startSortKey.isPresent()
-          && startSortKey.get().type() == RangeType.EXCLUSIVE
-          && Arrays.equals(iterator.key(), seekKeyBytes)) {
-        iterator.next();
+    boolean hasMore = false;
+    try (RocksIterator iterator = db.newIterator(cfHandle)) {
+      if (!reverse) {
+        byte[] seekBytes = (startKeyBytes != null) ? startKeyBytes : partitionPrefixBytes;
+        iterator.seek(seekBytes);
+        // Advance past the start boundary only when valid and matching the exact exclusive key
+        if (iterator.isValid()
+            && startKeyBytes != null
+            && startSortKey.get().type() == RangeType.EXCLUSIVE
+            && Arrays.equals(iterator.key(), startKeyBytes)) {
+          iterator.next();
+        }
+      } else {
+        byte[] seekBytes = (endKeyBytes != null) ? endKeyBytes : partitionUpperBoundBytes;
+        iterator.seekForPrev(seekBytes);
+        // When no end boundary is set, seekForPrev can land on exact upperBoundBytes (e.g.
+        // partitionKey + ' ' + ...); the prefix check below immediately terminates.
+        if (iterator.isValid()
+            && endKeyBytes != null
+            && endSortKey.get().type() == RangeType.EXCLUSIVE
+            && Arrays.equals(iterator.key(), endKeyBytes)) {
+          iterator.prev();
+        }
       }
 
-      // Iterate through matching items
-      while (iterator.isValid() && results.size() < effectiveLimit) {
+      while (iterator.isValid()) {
         byte[] currentKeyBytes = iterator.key();
-        String currentKey = new String(currentKeyBytes, StandardCharsets.UTF_8);
-
-        // Check if we're still in the same partition
-        if (!currentKey.startsWith(partitionPrefix)) {
+        if (currentKeyBytes.length < partitionPrefixBytes.length
+            || !Arrays.equals(
+                currentKeyBytes,
+                0,
+                partitionPrefixBytes.length,
+                partitionPrefixBytes,
+                0,
+                partitionPrefixBytes.length)) {
           break;
         }
 
         // Compare raw unsigned UTF-8 bytes to match RocksDB BytewiseComparator ordering
-        if (endKeyBytes != null) {
+        if (!reverse && endKeyBytes != null) {
           int cmp = Arrays.compareUnsigned(currentKeyBytes, endKeyBytes);
           if (cmp > 0 || (cmp == 0 && endSortKey.get().type() == RangeType.EXCLUSIVE)) {
             break;
           }
+        } else if (reverse && startKeyBytes != null) {
+          int cmp = Arrays.compareUnsigned(currentKeyBytes, startKeyBytes);
+          if (cmp < 0 || (cmp == 0 && startSortKey.get().type() == RangeType.EXCLUSIVE)) {
+            break;
+          }
         }
 
-        String currentSortKey = currentKey.substring(partitionPrefix.length());
+        if (results.size() == effectiveLimit) {
+          // Peeked one matching item past effectiveLimit without deserializing its value
+          hasMore = true;
+          break;
+        }
+
+        String currentSortKey =
+            new String(
+                currentKeyBytes,
+                partitionPrefixBytes.length,
+                currentKeyBytes.length - partitionPrefixBytes.length,
+                StandardCharsets.UTF_8);
         Map<String, Object> attributes = SerDeUtils.deserializeAttributes(iterator.value());
         results.add(new Item(new Key(partitionKey, currentSortKey), attributes));
 
-        iterator.next();
+        if (reverse) {
+          iterator.prev();
+        } else {
+          iterator.next();
+        }
       }
       iterator.status();
     }
 
+    Optional<Key> lastEvaluatedKey =
+        hasMore ? Optional.of(results.get(results.size() - 1).key()) : Optional.empty();
     logger.debug(
-        "QueryResults for: {}{}{} limit {} (effective {}) found items: {}",
+        "QueryResults for: {}{}{} reverse {} limit {} (effective {}) found items: {} hasMore: {}",
         partitionKey,
         PARTITION_SORT_KEY_SEPARATOR,
         range,
+        reverse,
         limit,
         effectiveLimit,
-        results.size());
+        results.size(),
+        hasMore);
 
-    return results;
+    return new QueryResult(results, lastEvaluatedKey);
   }
 
   @Override
@@ -375,6 +443,43 @@ public class RoxDBImpl implements RoxDB {
       return;
     }
     executeTransaction(txCtx -> txCtx.delete(tableName, key, condition, compiled));
+  }
+
+  @Override
+  public void deleteByPartition(String tableName, String partitionKey) throws RocksDBException {
+    ensureOpen();
+    List<ValidationResult> pkErrors = KeyValidator.isPartitionKeyValid(partitionKey);
+    if (!pkErrors.isEmpty()) {
+      throw new IllegalArgumentException(pkErrors.get(0).errorMessage());
+    }
+    Optional<ColumnFamilyHandle> columnFamily = getColumnFamily(tableName);
+    if (columnFamily.isEmpty()) {
+      logger.debug("Table not found, nothing to delete for partition: {}", tableName);
+      return;
+    }
+    ColumnFamilyHandle cfHandle = columnFamily.get();
+    byte[] beginKey =
+        (partitionKey + PARTITION_SORT_KEY_SEPARATOR).getBytes(StandardCharsets.UTF_8);
+    byte[] endKey =
+        (partitionKey + (char) (PARTITION_SORT_KEY_SEPARATOR + 1)).getBytes(StandardCharsets.UTF_8);
+
+    // RocksDB PessimisticTransactionDB does not support DeleteRangeCF (throws
+    // NotSupported/InvalidArgument) because PointLockManager tracks point keys. Scan keys only
+    // within [beginKey, endKey) using iterateUpperBound and delete atomically via WriteBatch.
+    try (Slice upperBound = new Slice(endKey);
+        ReadOptions readOptions = new ReadOptions().setIterateUpperBound(upperBound);
+        RocksIterator iterator = db.newIterator(cfHandle, readOptions);
+        WriteBatch writeBatch = new WriteBatch()) {
+      for (iterator.seek(beginKey); iterator.isValid(); iterator.next()) {
+        writeBatch.delete(cfHandle, iterator.key());
+      }
+      iterator.status();
+      if (writeBatch.count() > 0) {
+        db.write(transactionWriteOptions, writeBatch);
+      }
+      logger.debug(
+          "Deleted {} item(s) in partition {} of {}", writeBatch.count(), partitionKey, tableName);
+    }
   }
 
   @Override

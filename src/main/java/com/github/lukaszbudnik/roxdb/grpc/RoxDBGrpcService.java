@@ -143,6 +143,11 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               TableNameValidator.isValid(itemRequest.getQuery().getTable()),
               validateQueryKeys(itemRequest.getQuery()),
               validateQueryLimit(itemRequest.getQuery()));
+      case DELETE_BY_PARTITION ->
+          combine(
+              TableNameValidator.isValid(itemRequest.getDeleteByPartition().getTable()),
+              KeyValidator.isPartitionKeyValid(
+                  itemRequest.getDeleteByPartition().getPartitionKey()));
       case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
       default -> List.of(new ValidationResult(false, "Operation not set"));
     };
@@ -360,6 +365,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       case GET_ITEM -> getItem(itemRequest.getGetItem(), responseBuilder);
       case DELETE_ITEM -> deleteItem(itemRequest.getDeleteItem(), responseBuilder);
       case QUERY -> query(itemRequest.getQuery(), responseBuilder);
+      case DELETE_BY_PARTITION ->
+          deleteByPartition(itemRequest.getDeleteByPartition(), responseBuilder);
       case TRANSACT_WRITE_ITEMS ->
           transactWriteItems(itemRequest.getTransactWriteItems(), responseBuilder);
     }
@@ -444,16 +451,31 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       sortKeyRange = Optional.of(modelSortKeyRange);
     }
     int limit = query.getLimit();
-    var items = roxDB.query(tableName, query.getPartitionKey(), limit, sortKeyRange);
+    QueryResult queryResult =
+        roxDB.query(tableName, query.getPartitionKey(), limit, sortKeyRange, query.getReverse());
     var itemsQueryResultBuilder = ItemResponse.QueryResponse.ItemsQueryResult.newBuilder();
-    for (var item : items) {
+    for (var item : queryResult.items()) {
       var protoItem = ProtoUtils.modelToProto(item);
       itemsQueryResultBuilder.addItems(protoItem);
     }
 
-    responseBuilder.setQueryResponse(
+    var queryResponseBuilder =
         ItemResponse.QueryResponse.newBuilder()
-            .setItemsQueryResult(itemsQueryResultBuilder.build())
+            .setItemsQueryResult(itemsQueryResultBuilder.build());
+    queryResult
+        .lastEvaluatedKey()
+        .ifPresent(key -> queryResponseBuilder.setLastEvaluatedKey(ProtoUtils.modelToProto(key)));
+
+    responseBuilder.setQueryResponse(queryResponseBuilder.build());
+  }
+
+  private void deleteByPartition(
+      ItemRequest.DeleteByPartition request, ItemResponse.Builder responseBuilder)
+      throws RocksDBException {
+    roxDB.deleteByPartition(request.getTable(), request.getPartitionKey());
+    responseBuilder.setDeleteByPartitionResponse(
+        ItemResponse.DeleteByPartitionResponse.newBuilder()
+            .setPartitionKey(request.getPartitionKey())
             .build());
   }
 

@@ -74,13 +74,13 @@ public class ProtoUtils {
     throw new IllegalArgumentException("Unsupported type: " + obj.getClass());
   }
 
+  public static Key modelToProto(com.github.lukaszbudnik.roxdb.rocksdb.Key key) {
+    return Key.newBuilder().setPartitionKey(key.partitionKey()).setSortKey(key.sortKey()).build();
+  }
+
   public static Item modelToProto(com.github.lukaszbudnik.roxdb.rocksdb.Item item) {
     return Item.newBuilder()
-        .setKey(
-            Key.newBuilder()
-                .setPartitionKey(item.key().partitionKey())
-                .setSortKey(item.key().sortKey())
-                .build())
+        .setKey(modelToProto(item.key()))
         .setAttributes(ProtoUtils.mapToStruct(item.attributes()))
         .build();
   }

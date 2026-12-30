@@ -28,9 +28,19 @@ public interface RoxDB extends AutoCloseable {
       String tableName, String partitionKey, int limit, Optional<SortKeyRange> sortKeyRange)
       throws RocksDBException;
 
+  QueryResult query(
+      String tableName,
+      String partitionKey,
+      int limit,
+      Optional<SortKeyRange> sortKeyRange,
+      boolean reverse)
+      throws RocksDBException;
+
   void deleteItem(String tableName, Key key) throws RocksDBException;
 
   void deleteItem(String tableName, Key key, Condition condition) throws RocksDBException;
+
+  void deleteByPartition(String tableName, String partitionKey) throws RocksDBException;
 
   void executeTransaction(TransactionOperations transactionContext) throws RocksDBException;
 }

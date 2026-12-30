@@ -115,19 +115,23 @@ class RocksDBMetricsCollectorTest {
   }
 
   @Test
-  void defaultExporterFactoryReturnsNullSdk() {
-    MetricsExporterFactory minimal =
-        new MetricsExporterFactory() {
+  void otlpExporterFactoryReusesAndExposesOpenTelemetrySdk() {
+    OtlpMetricsExporterFactory factory =
+        new OtlpMetricsExporterFactory(
+            new MetricsConfig("http://localhost:4317", 10, List.of(), List.of())) {
           @Override
           public MetricExporter createMetricExporter() {
             return exporter;
           }
-
-          @Override
-          public Meter createMeter() {
-            return meter;
-          }
         };
-    org.junit.jupiter.api.Assertions.assertNull(minimal.getOpenTelemetrySdk());
+    org.junit.jupiter.api.Assertions.assertNull(factory.getOpenTelemetrySdk());
+    Meter created = factory.createMeter();
+    OpenTelemetrySdk sdk = factory.getOpenTelemetrySdk();
+    org.junit.jupiter.api.Assertions.assertNotNull(created);
+    org.junit.jupiter.api.Assertions.assertNotNull(sdk);
+    // Subsequent createMeter() calls reuse the same SDK instance
+    factory.createMeter();
+    org.junit.jupiter.api.Assertions.assertSame(sdk, factory.getOpenTelemetrySdk());
+    sdk.close();
   }
 }

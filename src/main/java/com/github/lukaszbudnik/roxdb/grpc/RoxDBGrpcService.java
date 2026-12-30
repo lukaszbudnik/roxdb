@@ -18,6 +18,10 @@ import org.slf4j.LoggerFactory;
 
 public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
   private static final Logger logger = LoggerFactory.getLogger(RoxDBGrpcService.class);
+  private static final Metadata.Key<String> CORRELATION_ID_METADATA_KEY =
+      Metadata.Key.of("correlationId", Metadata.ASCII_STRING_MARSHALLER);
+  private static final Metadata.Key<String> EXCEPTION_METADATA_KEY =
+      Metadata.Key.of("exception", Metadata.ASCII_STRING_MARSHALLER);
   private final RoxDB roxDB;
 
   public RoxDBGrpcService(RoxDB roxDB) {
@@ -38,31 +42,21 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           ItemResponse.Builder responseBuilder =
               ItemResponse.newBuilder().setCorrelationId(itemRequest.getCorrelationId());
 
-          List<ValidationResult> validationResults = validateRequest(itemRequest);
-          Optional<ValidationResult> invalidResult =
-              validationResults.stream().filter(r -> !r.valid()).findFirst();
-          if (invalidResult.isPresent()) {
-            List<ItemResponse.Error> errors =
-                validationResults.stream()
-                    .filter(vr -> !vr.valid())
-                    .map(vr ->
-                        ItemResponse.Error.newBuilder()
-                            .setCode(Status.Code.INVALID_ARGUMENT.value())
-                            .setMessage(vr.errorMessage())
-                            .build())
-                    .toList();
+          List<ItemResponse.Error> errors =
+              validateRequest(itemRequest).stream()
+                  .filter(vr -> !vr.valid())
+                  .map(vr ->
+                      ItemResponse.Error.newBuilder()
+                          .setCode(Status.Code.INVALID_ARGUMENT.value())
+                          .setMessage(vr.errorMessage())
+                          .build())
+                  .toList();
+          if (!errors.isEmpty()) {
             responseBuilder.setErrors(ItemResponse.Errors.newBuilder().addAllError(errors).build());
           } else {
             executeOperation(itemRequest, responseBuilder);
           }
           responseObserver.onNext(responseBuilder.build());
-        } catch (IllegalArgumentException e) {
-          logger.debug("Invalid client request: {}", e.getMessage());
-          responseObserver.onNext(
-              buildErrorResponse(
-                  itemRequest.getCorrelationId(),
-                  Status.Code.INVALID_ARGUMENT.value(),
-                  e.getMessage() != null ? e.getMessage() : "Invalid request"));
         } catch (ConditionCheckFailedException e) {
           logger.debug("Conditional check failed: {}", e.getMessage());
           responseObserver.onNext(
@@ -74,12 +68,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           if (terminated.compareAndSet(false, true)) {
             Status status = Status.INTERNAL.withDescription("Internal server error").withCause(t);
             Metadata metadata = new Metadata();
-            metadata.put(
-                Metadata.Key.of("correlationId", Metadata.ASCII_STRING_MARSHALLER),
-                itemRequest.getCorrelationId());
-            metadata.put(
-                Metadata.Key.of("exception", Metadata.ASCII_STRING_MARSHALLER),
-                t.getClass().getName());
+            metadata.put(CORRELATION_ID_METADATA_KEY, itemRequest.getCorrelationId());
+            metadata.put(EXCEPTION_METADATA_KEY, t.getClass().getName());
             logger.error("Error processing item request", t);
             responseObserver.onError(status.asException(metadata));
           }
@@ -122,12 +112,20 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           combine(
               TableNameValidator.isValid(itemRequest.getPutItem().getTable()),
               validateSingleKey(itemRequest.getPutItem().getItem().getKey()),
-              validateCondition(itemRequest.getPutItem()));
+              validateCondition(itemRequest.getPutItem()),
+              validateStruct(itemRequest.getPutItem().getItem().getAttributes()),
+              itemRequest.getPutItem().hasConditionParams()
+                  ? validateStruct(itemRequest.getPutItem().getConditionParams())
+                  : List.of());
       case UPDATE_ITEM ->
           combine(
               TableNameValidator.isValid(itemRequest.getUpdateItem().getTable()),
               validateSingleKey(itemRequest.getUpdateItem().getItem().getKey()),
-              validateCondition(itemRequest.getUpdateItem()));
+              validateCondition(itemRequest.getUpdateItem()),
+              validateStruct(itemRequest.getUpdateItem().getItem().getAttributes()),
+              itemRequest.getUpdateItem().hasConditionParams()
+                  ? validateStruct(itemRequest.getUpdateItem().getConditionParams())
+                  : List.of());
       case GET_ITEM ->
           combine(
               TableNameValidator.isValid(itemRequest.getGetItem().getTable()),
@@ -136,7 +134,10 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           combine(
               TableNameValidator.isValid(itemRequest.getDeleteItem().getTable()),
               validateSingleKey(itemRequest.getDeleteItem().getKey()),
-              validateCondition(itemRequest.getDeleteItem()));
+              validateCondition(itemRequest.getDeleteItem()),
+              itemRequest.getDeleteItem().hasConditionParams()
+                  ? validateStruct(itemRequest.getDeleteItem().getConditionParams())
+                  : List.of());
       case QUERY ->
           combine(
               TableNameValidator.isValid(itemRequest.getQuery().getTable()),
@@ -144,6 +145,30 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               validateQueryLimit(itemRequest.getQuery()));
       case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
       default -> List.of(new ValidationResult(false, "Operation not set"));
+    };
+  }
+
+  private static List<ValidationResult> validateStruct(com.google.protobuf.Struct struct) {
+    List<ValidationResult> errors = List.of();
+    for (com.google.protobuf.Value value : struct.getFieldsMap().values()) {
+      errors = appendErrors(errors, validateValue(value));
+    }
+    return errors;
+  }
+
+  private static List<ValidationResult> validateValue(com.google.protobuf.Value value) {
+    return switch (value.getKindCase()) {
+      case NUMBER_VALUE, STRING_VALUE, BOOL_VALUE, NULL_VALUE -> List.of();
+      case STRUCT_VALUE -> validateStruct(value.getStructValue());
+      case LIST_VALUE -> {
+        List<ValidationResult> errors = List.of();
+        for (com.google.protobuf.Value elem : value.getListValue().getValuesList()) {
+          errors = appendErrors(errors, validateValue(elem));
+        }
+        yield errors;
+      }
+      default ->
+          List.of(new ValidationResult(false, "Unsupported value type: " + value.getKindCase()));
     };
   }
 
@@ -263,25 +288,43 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     List<ValidationResult> tableErrors = List.of();
     List<ValidationResult> keyErrors = List.of();
     List<ValidationResult> conditionErrors = List.of();
+    List<ValidationResult> valueErrors = List.of();
     for (ItemRequest.TransactWriteItem item : transactWriteItems.getItemsList()) {
       String table;
       com.github.lukaszbudnik.roxdb.v1.Key key;
       List<ValidationResult> itemConditionErrors;
+      List<ValidationResult> itemValueErrors;
       switch (item.getOperationCase()) {
         case PUT -> {
           table = item.getPut().getTable();
           key = item.getPut().getItem().getKey();
           itemConditionErrors = validateCondition(item.getPut());
+          itemValueErrors =
+              combine(
+                  validateStruct(item.getPut().getItem().getAttributes()),
+                  item.getPut().hasConditionParams()
+                      ? validateStruct(item.getPut().getConditionParams())
+                      : List.of());
         }
         case UPDATE -> {
           table = item.getUpdate().getTable();
           key = item.getUpdate().getItem().getKey();
           itemConditionErrors = validateCondition(item.getUpdate());
+          itemValueErrors =
+              combine(
+                  validateStruct(item.getUpdate().getItem().getAttributes()),
+                  item.getUpdate().hasConditionParams()
+                      ? validateStruct(item.getUpdate().getConditionParams())
+                      : List.of());
         }
         case DELETE -> {
           table = item.getDelete().getTable();
           key = item.getDelete().getKey();
           itemConditionErrors = validateCondition(item.getDelete());
+          itemValueErrors =
+              item.getDelete().hasConditionParams()
+                  ? validateStruct(item.getDelete().getConditionParams())
+                  : List.of();
         }
         default -> {
           operationErrors =
@@ -293,8 +336,9 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(table));
       keyErrors = appendErrors(keyErrors, KeyValidator.isValid(ProtoUtils.protoToModel(key)));
       conditionErrors = appendErrors(conditionErrors, itemConditionErrors);
+      valueErrors = appendErrors(valueErrors, itemValueErrors);
     }
-    return combine(operationErrors, tableErrors, keyErrors, conditionErrors);
+    return combine(operationErrors, tableErrors, keyErrors, conditionErrors, valueErrors);
   }
 
   // groups are immutable until their first error; then one buffer per group collects them in order

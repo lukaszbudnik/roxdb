@@ -10,6 +10,7 @@ import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.File;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,6 +21,7 @@ public class RoxDBServer {
   private final RoxDBGrpcService roxDBGrpcService;
   private final Server server;
   private final HealthStatusManager healthStatusManager;
+  private final AtomicBoolean stopped = new AtomicBoolean(false);
   private volatile ServingStatus serviceStatus = ServingStatus.NOT_SERVING;
 
   public RoxDBServer(RoxDBConfig config, RoxDBGrpcService roxDBGrpcService) throws IOException {
@@ -64,6 +66,7 @@ public class RoxDBServer {
   public void start() throws IOException {
     logger.info("Starting server on port {}", port);
 
+    stopped.set(false);
     server.start();
 
     setServiceStatus(ServingStatus.SERVING);
@@ -72,6 +75,9 @@ public class RoxDBServer {
   }
 
   public void stop() throws InterruptedException {
+    if (!stopped.compareAndSet(false, true)) {
+      return;
+    }
     logger.info("Initiating graceful shutdown");
     setServiceStatus(ServingStatus.NOT_SERVING);
     healthStatusManager.enterTerminalState();
@@ -103,9 +109,5 @@ public class RoxDBServer {
     this.serviceStatus = servingStatus;
     healthStatusManager.setStatus(HealthStatusManager.SERVICE_NAME_ALL_SERVICES, servingStatus);
     healthStatusManager.setStatus(service, servingStatus);
-  }
-
-  BindableService getHealthService() {
-    return healthStatusManager.getHealthService();
   }
 }

@@ -47,6 +47,7 @@ public class Application {
         new RoxDBImpl(config.dbPath(), config.queryDefaultLimit(), config.queryMaxLimit());
     this.server = new RoxDBServer(config, new RoxDBGrpcService(roxDB));
     MetricExporter metricExporter = null;
+    RocksDBMetricsCollector metricsCollector = null;
     OpenTelemetrySdk openTelemetrySdk = null;
     if (!Strings.isNullOrEmpty(config.openTelemetryConfig())) {
       MetricsConfigReader metricsConfigReader = new MetricsConfigReader();
@@ -56,13 +57,13 @@ public class Application {
       metricExporter = metricsExporterFactory.createMetricExporter();
       Meter meter = metricsExporterFactory.createMeter();
       openTelemetrySdk = metricsExporterFactory.getOpenTelemetrySdk();
-      RocksDBMetricsCollector metricsCollector =
-          new RocksDBMetricsCollector(roxDB.getStatistics(), meter);
+      metricsCollector = new RocksDBMetricsCollector(roxDB.getStatistics(), meter);
       MetricsConfigProcessor metricsConfigProcessor = new MetricsConfigProcessor(metricsConfig);
       metricsCollector.createTickerTypeMetrics(metricsConfigProcessor.getTickerTypes());
       metricsCollector.createHistogramTypeMetrics(metricsConfigProcessor.getHistogramTypes());
     }
-    this.shutdownManager = new ShutdownManager(server, roxDB, metricExporter, openTelemetrySdk);
+    this.shutdownManager =
+        new ShutdownManager(server, roxDB, metricExporter, metricsCollector, openTelemetrySdk);
     server.start();
     shutdownManager.register();
   }

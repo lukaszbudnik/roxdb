@@ -18,52 +18,45 @@ public class MetricsConfigProcessor {
   }
 
   public List<TickerType> getTickerTypes() {
-    if (config == null || config.tickers() == null || config.tickers().isEmpty()) {
-      return List.of();
-    }
-    if (config.tickers().stream().anyMatch("*"::equals)) {
-      config.tickers().stream().filter(t -> !"*".equals(t)).forEach(this::parseTickerType);
-      return Arrays.asList(TickerType.values());
-    }
-    return config.tickers().stream().map(this::parseTickerType).filter(Objects::nonNull).toList();
-  }
-
-  private TickerType parseTickerType(String ticker) {
-    if (ticker == null || ticker.isBlank()) {
-      logger.warn("Ignoring blank RocksDB ticker name in metrics config");
-      return null;
-    }
-    try {
-      return TickerType.valueOf(ticker.trim().toUpperCase(Locale.ROOT));
-    } catch (IllegalArgumentException e) {
-      logger.warn("Unrecognized RocksDB TickerType in metrics config: '{}'", ticker);
-      return null;
-    }
+    return config == null
+        ? List.of()
+        : resolveTypes(config.tickers(), TickerType.class, "ticker", "TickerType");
   }
 
   public List<HistogramType> getHistogramTypes() {
-    if (config == null || config.histograms() == null || config.histograms().isEmpty()) {
+    return config == null
+        ? List.of()
+        : resolveTypes(config.histograms(), HistogramType.class, "histogram", "HistogramType");
+  }
+
+  private <E extends Enum<E>> List<E> resolveTypes(
+      List<String> rawNames, Class<E> enumType, String label, String enumLabel) {
+    if (rawNames == null || rawNames.isEmpty()) {
       return List.of();
     }
-    if (config.histograms().stream().anyMatch("*"::equals)) {
-      config.histograms().stream().filter(h -> !"*".equals(h)).forEach(this::parseHistogramType);
-      return Arrays.asList(HistogramType.values());
+    boolean wildcard = rawNames.stream().anyMatch(n -> n != null && "*".equals(n.trim()));
+    if (wildcard) {
+      rawNames.stream()
+          .filter(n -> n == null || !"*".equals(n.trim()))
+          .forEach(n -> parseEnum(n, enumType, label, enumLabel));
+      return Arrays.asList(enumType.getEnumConstants());
     }
-    return config.histograms().stream()
-        .map(this::parseHistogramType)
+    return rawNames.stream()
+        .map(n -> parseEnum(n, enumType, label, enumLabel))
         .filter(Objects::nonNull)
         .toList();
   }
 
-  private HistogramType parseHistogramType(String histogram) {
-    if (histogram == null || histogram.isBlank()) {
-      logger.warn("Ignoring blank RocksDB histogram name in metrics config");
+  private <E extends Enum<E>> E parseEnum(
+      String rawName, Class<E> enumType, String label, String enumLabel) {
+    if (rawName == null || rawName.isBlank()) {
+      logger.warn("Ignoring blank RocksDB {} name in metrics config", label);
       return null;
     }
     try {
-      return HistogramType.valueOf(histogram.trim().toUpperCase(Locale.ROOT));
+      return Enum.valueOf(enumType, rawName.trim().toUpperCase(Locale.ROOT));
     } catch (IllegalArgumentException e) {
-      logger.warn("Unrecognized RocksDB HistogramType in metrics config: '{}'", histogram);
+      logger.warn("Unrecognized RocksDB {} in metrics config: '{}'", enumLabel, rawName);
       return null;
     }
   }

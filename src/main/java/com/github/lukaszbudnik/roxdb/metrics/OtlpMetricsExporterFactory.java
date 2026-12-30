@@ -43,7 +43,6 @@ public class OtlpMetricsExporterFactory implements MetricsExporterFactory {
     return openTelemetrySdk.getMeter("rocksdb-metrics");
   }
 
-  @Override
   public OpenTelemetrySdk getOpenTelemetrySdk() {
     return openTelemetrySdk;
   }

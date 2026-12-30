@@ -149,31 +149,47 @@ class HealthServiceTest {
       List<HealthCheckResponse.ServingStatus> watched = new CopyOnWriteArrayList<>();
       CountDownLatch gotServing = new CountDownLatch(1);
       CountDownLatch gotNotServing = new CountDownLatch(2);
-      HealthGrpc.newStub(serverChannel)
-          .watch(
-              HealthCheckRequest.newBuilder().setService("").build(),
-              new StreamObserver<>() {
-                @Override
-                public void onNext(HealthCheckResponse value) {
-                  watched.add(value.getStatus());
-                  gotServing.countDown();
-                  gotNotServing.countDown();
-                }
+      io.grpc.Context.CancellableContext watchContext =
+          io.grpc.Context.current().withCancellation();
+      watchContext.run(() ->
+          HealthGrpc.newStub(serverChannel)
+              .watch(
+                  HealthCheckRequest.newBuilder().setService("").build(),
+                  new StreamObserver<>() {
+                    @Override
+                    public void onNext(HealthCheckResponse value) {
+                      watched.add(value.getStatus());
+                      gotServing.countDown();
+                      gotNotServing.countDown();
+                    }
 
-                @Override
-                public void onError(Throwable t) {
-                  // Expected once server finishes stopping
-                }
+                    @Override
+                    public void onError(Throwable t) {
+                      // Expected when watchContext is cancelled after NOT_SERVING
+                    }
 
-                @Override
-                public void onCompleted() {
-                  // no-op
-                }
-              });
+                    @Override
+                    public void onCompleted() {
+                      // no-op
+                    }
+                  }));
 
       assertTrue(gotServing.await(2, TimeUnit.SECONDS));
-      roxDBServer.stop();
-      assertTrue(gotNotServing.await(2, TimeUnit.SECONDS));
+      java.util.concurrent.CompletableFuture<Void> stopFuture =
+          java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+              roxDBServer.stop();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new RuntimeException(e);
+            }
+          });
+      try {
+        assertTrue(gotNotServing.await(2, TimeUnit.SECONDS));
+      } finally {
+        watchContext.cancel(null);
+      }
+      stopFuture.get(5, TimeUnit.SECONDS);
       assertEquals(HealthCheckResponse.ServingStatus.NOT_SERVING, roxDBServer.getServiceStatus());
       assertEquals(
           List.of(

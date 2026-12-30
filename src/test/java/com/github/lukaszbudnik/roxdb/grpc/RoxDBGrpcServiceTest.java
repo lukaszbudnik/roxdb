@@ -458,21 +458,23 @@ class RoxDBGrpcServiceTest {
                 RangeBoundary.inclusive(sortKeyPrefix + "0"),
                 RangeBoundary.inclusive(sortKeyPrefix + "2")));
 
-    when(roxDB.query(eq(table), eq(partitionKey), eq(10), eq(sortKeyRange)))
+    when(roxDB.query(eq(table), eq(partitionKey), eq(10), eq(sortKeyRange), eq(false)))
         .thenReturn(
-            List.of(
-                new com.github.lukaszbudnik.roxdb.rocksdb.Item(
-                    new com.github.lukaszbudnik.roxdb.rocksdb.Key(
-                        partitionKey, sortKeyPrefix + "0"),
-                    Map.of("field", "value1")),
-                new com.github.lukaszbudnik.roxdb.rocksdb.Item(
-                    new com.github.lukaszbudnik.roxdb.rocksdb.Key(
-                        partitionKey, sortKeyPrefix + "1"),
-                    Map.of("field", "value2")),
-                new com.github.lukaszbudnik.roxdb.rocksdb.Item(
-                    new com.github.lukaszbudnik.roxdb.rocksdb.Key(
-                        partitionKey, sortKeyPrefix + "2"),
-                    Map.of("field", "value3"))));
+            new QueryResult(
+                List.of(
+                    new com.github.lukaszbudnik.roxdb.rocksdb.Item(
+                        new com.github.lukaszbudnik.roxdb.rocksdb.Key(
+                            partitionKey, sortKeyPrefix + "0"),
+                        Map.of("field", "value1")),
+                    new com.github.lukaszbudnik.roxdb.rocksdb.Item(
+                        new com.github.lukaszbudnik.roxdb.rocksdb.Key(
+                            partitionKey, sortKeyPrefix + "1"),
+                        Map.of("field", "value2")),
+                    new com.github.lukaszbudnik.roxdb.rocksdb.Item(
+                        new com.github.lukaszbudnik.roxdb.rocksdb.Key(
+                            partitionKey, sortKeyPrefix + "2"),
+                        Map.of("field", "value3"))),
+                Optional.empty()));
 
     // Create and store test items
     StreamObserver<ItemRequest> requestObserver =
@@ -531,7 +533,7 @@ class RoxDBGrpcServiceTest {
 
     assertTrue(latch.await(1, TimeUnit.SECONDS));
 
-    verify(roxDB).query(eq(table), eq(partitionKey), eq(10), eq(sortKeyRange));
+    verify(roxDB).query(eq(table), eq(partitionKey), eq(10), eq(sortKeyRange), eq(false));
 
     // Verify query response
     ItemResponse queryResponse = responses.get(queryId.toString());
@@ -1706,7 +1708,8 @@ class RoxDBGrpcServiceTest {
   @Test
   void queryOmittedLimitDelegatesZeroAndNegativeLimitReturnsErrorsKeepingStreamOpen()
       throws Exception {
-    when(roxDB.query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()))).thenReturn(List.of());
+    when(roxDB.query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()), eq(false)))
+        .thenReturn(new QueryResult(List.of(), Optional.empty()));
 
     ItemRequest negativeLimit =
         ItemRequest.newBuilder()
@@ -1739,8 +1742,67 @@ class RoxDBGrpcServiceTest {
     assertTrue(okResp.hasQueryResponse());
     assertEquals(0, okResp.getQueryResponse().getItemsQueryResult().getItemsCount());
 
-    verify(roxDB, times(1)).query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()));
+    verify(roxDB, times(1)).query(eq("users"), eq("pk1"), eq(0), eq(Optional.empty()), eq(false));
     verifyNoMoreInteractions(roxDB);
+  }
+
+  @Test
+  void reverseQueryWithLastEvaluatedKeyAndDeleteByPartition() throws Exception {
+    com.github.lukaszbudnik.roxdb.rocksdb.Key cursor =
+        new com.github.lukaszbudnik.roxdb.rocksdb.Key("pk1", "sk2");
+    when(roxDB.query(eq("users"), eq("pk1"), eq(2), eq(Optional.empty()), eq(true)))
+        .thenReturn(
+            new QueryResult(
+                List.of(
+                    new com.github.lukaszbudnik.roxdb.rocksdb.Item(
+                        new com.github.lukaszbudnik.roxdb.rocksdb.Key("pk1", "sk3"),
+                        Map.of("v", 3.0)),
+                    new com.github.lukaszbudnik.roxdb.rocksdb.Item(cursor, Map.of("v", 2.0))),
+                Optional.of(cursor)));
+
+    ItemRequest revReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("rev")
+            .setQuery(
+                ItemRequest.Query.newBuilder()
+                    .setTable("users")
+                    .setPartitionKey("pk1")
+                    .setLimit(2)
+                    .setReverse(true))
+            .build();
+    ItemRequest delReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("del-part")
+            .setDeleteByPartition(
+                ItemRequest.DeleteByPartition.newBuilder().setTable("users").setPartitionKey("pk1"))
+            .build();
+    ItemRequest invalidDelReq =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-del-part")
+            .setDeleteByPartition(
+                ItemRequest.DeleteByPartition.newBuilder().setTable("ab").setPartitionKey(""))
+            .build();
+
+    List<ItemResponse> responses = processItems(revReq, delReq, invalidDelReq);
+    assertEquals(3, responses.size());
+
+    ItemResponse.QueryResponse qResp = responses.get(0).getQueryResponse();
+    assertEquals(2, qResp.getItemsQueryResult().getItemsCount());
+    assertTrue(qResp.hasLastEvaluatedKey());
+    assertEquals("pk1", qResp.getLastEvaluatedKey().getPartitionKey());
+    assertEquals("sk2", qResp.getLastEvaluatedKey().getSortKey());
+
+    assertTrue(responses.get(1).hasDeleteByPartitionResponse());
+    assertEquals("pk1", responses.get(1).getDeleteByPartitionResponse().getPartitionKey());
+
+    assertTrue(responses.get(2).hasErrors());
+    assertEquals(2, responses.get(2).getErrors().getErrorCount());
+    assertEquals(TABLE_PATTERN_MESSAGE, responses.get(2).getErrors().getError(0).getMessage());
+    assertEquals(
+        "Partition key cannot be blank", responses.get(2).getErrors().getError(1).getMessage());
+
+    verify(roxDB).query(eq("users"), eq("pk1"), eq(2), eq(Optional.empty()), eq(true));
+    verify(roxDB).deleteByPartition("users", "pk1");
   }
 
   @Test

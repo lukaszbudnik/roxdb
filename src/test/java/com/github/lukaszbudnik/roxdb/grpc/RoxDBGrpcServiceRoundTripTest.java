@@ -503,6 +503,167 @@ class RoxDBGrpcServiceRoundTripTest {
     assertEquals(List.of("default", "docs"), columnFamilyNames());
   }
 
+  @Test
+  void reversePaginationCursorAndDeleteByPartitionRoundTrip() throws Exception {
+    for (int i = 1; i <= 5; i++) {
+      String sk = String.format("sk%02d", i);
+      ItemRequest put =
+          ItemRequest.newBuilder()
+              .setCorrelationId("put-" + i)
+              .setPutItem(
+                  ItemRequest.PutItem.newBuilder()
+                      .setTable("orders")
+                      .setItem(
+                          Item.newBuilder()
+                              .setKey(Key.newBuilder().setPartitionKey("user#1").setSortKey(sk))
+                              .setAttributes(
+                                  Struct.newBuilder()
+                                      .putFields(
+                                          "i", Value.newBuilder().setNumberValue(i).build()))))
+              .build();
+      processItems(List.of(put));
+    }
+    // Sibling partitions that must stay intact after deleting user#1
+    processItems(
+        List.of(
+            ItemRequest.newBuilder()
+                .setCorrelationId("put-10")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("orders")
+                        .setItem(
+                            Item.newBuilder()
+                                .setKey(
+                                    Key.newBuilder()
+                                        .setPartitionKey("user#10")
+                                        .setSortKey("sk01"))))
+                .build(),
+            ItemRequest.newBuilder()
+                .setCorrelationId("put-2")
+                .setPutItem(
+                    ItemRequest.PutItem.newBuilder()
+                        .setTable("orders")
+                        .setItem(
+                            Item.newBuilder()
+                                .setKey(
+                                    Key.newBuilder().setPartitionKey("user#2").setSortKey("sk01"))))
+                .build()));
+
+    // Reverse paginate 2 items per page: [sk05, sk04] -> [sk03, sk02] -> [sk01]
+    ItemResponse page1 =
+        processItems(
+                List.of(
+                    ItemRequest.newBuilder()
+                        .setCorrelationId("p1")
+                        .setQuery(
+                            ItemRequest.Query.newBuilder()
+                                .setTable("orders")
+                                .setPartitionKey("user#1")
+                                .setLimit(2)
+                                .setReverse(true))
+                        .build()))
+            .get(0);
+    assertEquals(
+        List.of("sk05", "sk04"),
+        page1.getQueryResponse().getItemsQueryResult().getItemsList().stream()
+            .map(i -> i.getKey().getSortKey())
+            .toList());
+    assertTrue(page1.getQueryResponse().hasLastEvaluatedKey());
+    assertEquals("sk04", page1.getQueryResponse().getLastEvaluatedKey().getSortKey());
+
+    ItemResponse page2 =
+        processItems(
+                List.of(
+                    ItemRequest.newBuilder()
+                        .setCorrelationId("p2")
+                        .setQuery(
+                            ItemRequest.Query.newBuilder()
+                                .setTable("orders")
+                                .setPartitionKey("user#1")
+                                .setLimit(2)
+                                .setReverse(true)
+                                .setSortKeyRange(
+                                    ItemRequest.SortKeyRange.newBuilder()
+                                        .setEnd(
+                                            ItemRequest.RangeBoundary.newBuilder()
+                                                .setType(ItemRequest.RangeType.EXCLUSIVE)
+                                                .setValue("sk04"))))
+                        .build()))
+            .get(0);
+    assertEquals(
+        List.of("sk03", "sk02"),
+        page2.getQueryResponse().getItemsQueryResult().getItemsList().stream()
+            .map(i -> i.getKey().getSortKey())
+            .toList());
+    assertTrue(page2.getQueryResponse().hasLastEvaluatedKey());
+
+    ItemResponse page3 =
+        processItems(
+                List.of(
+                    ItemRequest.newBuilder()
+                        .setCorrelationId("p3")
+                        .setQuery(
+                            ItemRequest.Query.newBuilder()
+                                .setTable("orders")
+                                .setPartitionKey("user#1")
+                                .setLimit(2)
+                                .setReverse(true)
+                                .setSortKeyRange(
+                                    ItemRequest.SortKeyRange.newBuilder()
+                                        .setEnd(
+                                            ItemRequest.RangeBoundary.newBuilder()
+                                                .setType(ItemRequest.RangeType.EXCLUSIVE)
+                                                .setValue("sk02"))))
+                        .build()))
+            .get(0);
+    assertEquals(
+        List.of("sk01"),
+        page3.getQueryResponse().getItemsQueryResult().getItemsList().stream()
+            .map(i -> i.getKey().getSortKey())
+            .toList());
+    assertTrue(!page3.getQueryResponse().hasLastEvaluatedKey());
+
+    // DeleteByPartition removes only user#1
+    List<ItemResponse> delAndVerify =
+        processItems(
+            List.of(
+                ItemRequest.newBuilder()
+                    .setCorrelationId("del")
+                    .setDeleteByPartition(
+                        ItemRequest.DeleteByPartition.newBuilder()
+                            .setTable("orders")
+                            .setPartitionKey("user#1"))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("q1")
+                    .setQuery(
+                        ItemRequest.Query.newBuilder()
+                            .setTable("orders")
+                            .setPartitionKey("user#1")
+                            .setLimit(10))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("q10")
+                    .setQuery(
+                        ItemRequest.Query.newBuilder()
+                            .setTable("orders")
+                            .setPartitionKey("user#10")
+                            .setLimit(10))
+                    .build(),
+                ItemRequest.newBuilder()
+                    .setCorrelationId("q2")
+                    .setQuery(
+                        ItemRequest.Query.newBuilder()
+                            .setTable("orders")
+                            .setPartitionKey("user#2")
+                            .setLimit(10))
+                    .build()));
+    assertEquals("user#1", delAndVerify.get(0).getDeleteByPartitionResponse().getPartitionKey());
+    assertEquals(0, delAndVerify.get(1).getQueryResponse().getItemsQueryResult().getItemsCount());
+    assertEquals(1, delAndVerify.get(2).getQueryResponse().getItemsQueryResult().getItemsCount());
+    assertEquals(1, delAndVerify.get(3).getQueryResponse().getItemsQueryResult().getItemsCount());
+  }
+
   // sends the requests on one stream and returns the responses in arrival order
   private List<ItemResponse> processItems(List<ItemRequest> requests) throws Exception {
     List<ItemResponse> responses = new CopyOnWriteArrayList<>();

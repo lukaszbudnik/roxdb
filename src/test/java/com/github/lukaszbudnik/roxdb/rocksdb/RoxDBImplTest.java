@@ -1112,6 +1112,195 @@ class RoxDBImplTest {
   }
 
   @Test
+  void queryForwardAndReversePaginationAndBoundaryCombinations() throws RocksDBException {
+    // Missing table and empty partition return empty items and no cursor without creating CF
+    QueryResult missing = roxdb.query("no_such_table", "user#1", 3, Optional.empty(), true);
+    Assertions.assertTrue(missing.items().isEmpty());
+    Assertions.assertTrue(missing.lastEvaluatedKey().isEmpty());
+    Assertions.assertTrue(roxdb.getColumnFamily("no_such_table").isEmpty());
+
+    for (String sk : List.of("a", "b", "c", "d", "e", "f")) {
+      roxdb.putItem("items", new Item(new Key("p", sk), singleAttribute("sk", sk)));
+    }
+    roxdb.putItem("items", new Item(new Key("p0", "z"), singleAttribute("sk", "z")));
+    roxdb.putItem("items", new Item(new Key("p ", "space"), singleAttribute("sk", "space")));
+
+    // Empty partition returns empty items and no cursor
+    QueryResult emptyPart = roxdb.query("items", "empty", 3, Optional.empty(), false);
+    Assertions.assertTrue(emptyPart.items().isEmpty());
+    Assertions.assertTrue(emptyPart.lastEvaluatedKey().isEmpty());
+
+    // Exact page-size boundary (6 items, limit 3): page 1 has cursor, page 2 has NO cursor
+    QueryResult fwd1 = roxdb.query("items", "p", 3, Optional.empty(), false);
+    Assertions.assertEquals(
+        List.of("a", "b", "c"), fwd1.items().stream().map(i -> i.key().sortKey()).toList());
+    Assertions.assertEquals(Optional.of(new Key("p", "c")), fwd1.lastEvaluatedKey());
+
+    QueryResult fwd2 =
+        roxdb.query(
+            "items", "p", 3, Optional.of(SortKeyRange.from(RangeBoundary.exclusive("c"))), false);
+    Assertions.assertEquals(
+        List.of("d", "e", "f"), fwd2.items().stream().map(i -> i.key().sortKey()).toList());
+    Assertions.assertTrue(fwd2.lastEvaluatedKey().isEmpty());
+
+    // Reverse exact page-size boundary
+    QueryResult rev1 = roxdb.query("items", "p", 3, Optional.empty(), true);
+    Assertions.assertEquals(
+        List.of("f", "e", "d"), rev1.items().stream().map(i -> i.key().sortKey()).toList());
+    Assertions.assertEquals(Optional.of(new Key("p", "d")), rev1.lastEvaluatedKey());
+
+    QueryResult rev2 =
+        roxdb.query(
+            "items", "p", 3, Optional.of(SortKeyRange.to(RangeBoundary.exclusive("d"))), true);
+    Assertions.assertEquals(
+        List.of("c", "b", "a"), rev2.items().stream().map(i -> i.key().sortKey()).toList());
+    Assertions.assertTrue(rev2.lastEvaluatedKey().isEmpty());
+
+    // All 4 SortKeyRange combinations in reverse + non-existent exclusive end boundary
+    Assertions.assertEquals(
+        List.of("e", "d", "c", "b"),
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("b"), RangeBoundary.inclusive("e"))),
+                true)
+            .items()
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+    Assertions.assertEquals(
+        List.of("d", "c", "b"),
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("b"), RangeBoundary.exclusive("e"))),
+                true)
+            .items()
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+    Assertions.assertEquals(
+        List.of("e", "d", "c"),
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.exclusive("b"), RangeBoundary.inclusive("e"))),
+                true)
+            .items()
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+    Assertions.assertEquals(
+        List.of("d", "c"),
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.exclusive("b"), RangeBoundary.exclusive("e"))),
+                true)
+            .items()
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+    Assertions.assertEquals(
+        List.of("b", "a"),
+        roxdb
+            .query(
+                "items", "p", 10, Optional.of(SortKeyRange.to(RangeBoundary.exclusive("b1"))), true)
+            .items()
+            .stream()
+            .map(i -> i.key().sortKey())
+            .toList());
+
+    // Inverted range and empty single-point range short-circuit cleanly
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.inclusive("e"), RangeBoundary.inclusive("b"))),
+                true)
+            .items()
+            .isEmpty());
+    Assertions.assertTrue(
+        roxdb
+            .query(
+                "items",
+                "p",
+                10,
+                Optional.of(
+                    SortKeyRange.between(
+                        RangeBoundary.exclusive("c"), RangeBoundary.inclusive("c"))),
+                true)
+            .items()
+            .isEmpty());
+  }
+
+  @Test
+  void deleteByPartitionRemovesOnlyTargetPartitionAndPersistsAcrossReopen()
+      throws RocksDBException {
+    // Missing table is a no-op and creates no column family
+    roxdb.deleteByPartition("missing_tbl", "user#1");
+    Assertions.assertTrue(roxdb.getColumnFamily("missing_tbl").isEmpty());
+
+    // Invalid partition keys rejected before CF lookup
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> roxdb.deleteByPartition("missing_tbl", ""));
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            roxdb.deleteByPartition("missing_tbl", "bad" + RoxDBImpl.PARTITION_SORT_KEY_SEPARATOR));
+    Assertions.assertTrue(roxdb.getColumnFamily("missing_tbl").isEmpty());
+
+    for (int i = 0; i < 50; i++) {
+      roxdb.putItem(
+          "users",
+          new Item(new Key("user#1", String.format("item%03d", i)), singleAttribute("i", i)));
+    }
+    roxdb.putItem("users", new Item(new Key("user#0", "a"), singleAttribute("p", "0")));
+    roxdb.putItem("users", new Item(new Key("user#1 ", "a"), singleAttribute("p", "space")));
+    roxdb.putItem("users", new Item(new Key("user#10", "a"), singleAttribute("p", "10")));
+    roxdb.putItem("users", new Item(new Key("user#2", "a"), singleAttribute("p", "2")));
+
+    roxdb.deleteByPartition("users", "user#1");
+    // Deleting empty partition again is a safe no-op
+    roxdb.deleteByPartition("users", "user#1");
+
+    Assertions.assertTrue(roxdb.query("users", "user#1", 100, Optional.empty()).isEmpty());
+    Assertions.assertEquals(1, roxdb.query("users", "user#0", 10, Optional.empty()).size());
+    Assertions.assertEquals(1, roxdb.query("users", "user#1 ", 10, Optional.empty()).size());
+    Assertions.assertEquals(1, roxdb.query("users", "user#10", 10, Optional.empty()).size());
+    Assertions.assertEquals(1, roxdb.query("users", "user#2", 10, Optional.empty()).size());
+
+    // Persistence across close and reopen
+    roxdb.close();
+    Assertions.assertThrows(
+        IllegalStateException.class, () -> roxdb.deleteByPartition("users", "user#2"));
+    roxdb = new RoxDBImpl(dbPath.toString());
+    Assertions.assertTrue(roxdb.query("users", "user#1", 100, Optional.empty()).isEmpty());
+    Assertions.assertEquals(1, roxdb.query("users", "user#10", 10, Optional.empty()).size());
+    Assertions.assertEquals(1, roxdb.query("users", "user#2", 10, Optional.empty()).size());
+  }
+
+  @Test
   void closeReleasesOpenedAndCreatedHandles() throws RocksDBException {
     ColumnFamilyHandle defaultHandle = roxdb.getColumnFamily("default").orElseThrow();
     ColumnFamilyHandle ordersHandle = roxdb.getOrCreateColumnFamily("orders");

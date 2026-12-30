@@ -6,12 +6,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class KeyValidator {
-  public static List<ValidationResult> isValid(Key key) {
+  public static List<ValidationResult> isPartitionKeyValid(String partitionKey) {
     List<ValidationResult> validationResults = new ArrayList<>();
-    if (key.partitionKey().isEmpty()) {
+    if (partitionKey == null || partitionKey.isEmpty()) {
       validationResults.add(new ValidationResult(false, "Partition key cannot be blank"));
-    }
-    if (key.partitionKey().contains(String.valueOf(PARTITION_SORT_KEY_SEPARATOR))) {
+    } else if (partitionKey.contains(String.valueOf(PARTITION_SORT_KEY_SEPARATOR))) {
       validationResults.add(
           new ValidationResult(
               false,
@@ -19,6 +18,12 @@ public class KeyValidator {
                   "Partition key cannot contain character U+%04X",
                   (int) PARTITION_SORT_KEY_SEPARATOR)));
     }
+    return validationResults;
+  }
+
+  public static List<ValidationResult> isValid(Key key) {
+    List<ValidationResult> validationResults =
+        new ArrayList<>(isPartitionKeyValid(key.partitionKey()));
     if (key.sortKey().isEmpty()) {
       validationResults.add(new ValidationResult(false, "Sort key cannot be blank"));
     }

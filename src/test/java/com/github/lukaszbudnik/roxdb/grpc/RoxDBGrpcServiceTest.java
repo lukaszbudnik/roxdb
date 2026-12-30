@@ -1269,18 +1269,12 @@ class RoxDBGrpcServiceTest {
   }
 
   @Test
-  void unsetOperationStillFailsStream() throws InterruptedException {
-    // given: a request with no operation set, on its own stream
+  void unsetOperationsAndMalformedValuesReturnInvalidArgumentAndKeepStreamOpen()
+      throws InterruptedException, RocksDBException {
+    when(roxDB.getItem(eq("users"), any(com.github.lukaszbudnik.roxdb.rocksdb.Key.class)))
+        .thenReturn(null);
+
     ItemRequest unsetOperation = ItemRequest.newBuilder().setCorrelationId("unset").build();
-
-    // when
-    StatusRuntimeException error = processItemsExpectingError(unsetOperation);
-
-    // then
-    assertInternalError(error, "unset", IllegalArgumentException.class);
-    verifyNoInteractions(roxDB);
-
-    // given: a transaction whose item has no operation set, on a fresh stream
     ItemRequest unsetTransactionItem =
         ItemRequest.newBuilder()
             .setCorrelationId("unset-item")
@@ -1288,12 +1282,59 @@ class RoxDBGrpcServiceTest {
                 ItemRequest.TransactWriteItems.newBuilder()
                     .addItems(ItemRequest.TransactWriteItem.newBuilder()))
             .build();
+    ItemRequest badValue =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-val")
+            .setPutItem(
+                ItemRequest.PutItem.newBuilder()
+                    .setTable("users")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(validKey())
+                            .setAttributes(
+                                Struct.newBuilder()
+                                    .putFields("x", Value.newBuilder().build())
+                                    .build())))
+            .build();
+    ItemRequest validGet = getRequest("ok-after", "users");
 
-    // when
-    StatusRuntimeException itemError = processItemsExpectingError(unsetTransactionItem);
+    List<ItemResponse> responses =
+        processItems(unsetOperation, unsetTransactionItem, badValue, validGet);
+    assertEquals(4, responses.size());
 
-    // then
-    assertInternalError(itemError, "unset-item", IllegalArgumentException.class);
+    assertEquals("unset", responses.get(0).getCorrelationId());
+    assertEquals(
+        Status.Code.INVALID_ARGUMENT.value(), responses.get(0).getErrors().getError(0).getCode());
+    assertEquals("Operation not set", responses.get(0).getErrors().getError(0).getMessage());
+
+    assertEquals("unset-item", responses.get(1).getCorrelationId());
+    assertEquals(
+        Status.Code.INVALID_ARGUMENT.value(), responses.get(1).getErrors().getError(0).getCode());
+    assertEquals("Invalid operation", responses.get(1).getErrors().getError(0).getMessage());
+
+    assertEquals("bad-val", responses.get(2).getCorrelationId());
+    assertEquals(
+        Status.Code.INVALID_ARGUMENT.value(), responses.get(2).getErrors().getError(0).getCode());
+    assertTrue(responses.get(2).getErrors().getError(0).getMessage().contains("Unsupported value"));
+
+    assertEquals("ok-after", responses.get(3).getCorrelationId());
+    assertTrue(responses.get(3).hasGetItemResponse());
+  }
+
+  @Test
+  void clientOnErrorDoesNotEchoOnErrorBackToResponseObserver() {
+    RoxDBGrpcService service = new RoxDBGrpcService(roxDB);
+    @SuppressWarnings("unchecked")
+    StreamObserver<ItemResponse> responseObserver = mock(StreamObserver.class);
+    StreamObserver<ItemRequest> requestObserver = service.processItems(responseObserver);
+
+    requestObserver.onError(Status.CANCELLED.asRuntimeException());
+    requestObserver.onError(Status.UNAVAILABLE.asRuntimeException());
+    // Subsequent events after client error are safely ignored
+    requestObserver.onNext(getRequest("ignored", "users"));
+    requestObserver.onCompleted();
+
+    verifyNoInteractions(responseObserver);
     verifyNoInteractions(roxDB);
   }
 
@@ -1649,7 +1690,8 @@ class RoxDBGrpcServiceTest {
         responses.get(0).getErrors().getError(0).getCode());
   }
 
-  // exactly one response for correlationId, carrying these messages in order, each with code 0
+  // exactly one response for correlationId, carrying these messages in order, each with
+  // INVALID_ARGUMENT (code 3)
   private static void assertErrors(
       List<ItemResponse> responses, String correlationId, String... messages) {
     assertEquals(1, responses.size());
@@ -1658,7 +1700,7 @@ class RoxDBGrpcServiceTest {
     assertTrue(response.hasErrors(), () -> "Expected Errors in " + response);
     List<ItemResponse.Error> errors = response.getErrors().getErrorList();
     assertEquals(List.of(messages), errors.stream().map(ItemResponse.Error::getMessage).toList());
-    errors.forEach(error -> assertEquals(0, error.getCode()));
+    errors.forEach(error -> assertEquals(Status.Code.INVALID_ARGUMENT.value(), error.getCode()));
   }
 
   @Test
@@ -1684,11 +1726,12 @@ class RoxDBGrpcServiceTest {
     List<ItemResponse> responses = processItems(negativeLimit, omittedLimit);
     assertEquals(2, responses.size());
 
+    // verify gRPC response contains Errors message
     ItemResponse errResp = responses.get(0);
     assertEquals("neg-limit", errResp.getCorrelationId());
     assertTrue(errResp.hasErrors());
     assertEquals(1, errResp.getErrors().getErrorCount());
-    assertEquals(0, errResp.getErrors().getError(0).getCode());
+    assertEquals(Status.Code.INVALID_ARGUMENT.value(), errResp.getErrors().getError(0).getCode());
     assertEquals("Query limit cannot be negative", errResp.getErrors().getError(0).getMessage());
 
     ItemResponse okResp = responses.get(1);

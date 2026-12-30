@@ -11,6 +11,7 @@ import java.time.Duration;
 public class OtlpMetricsExporterFactory implements MetricsExporterFactory {
   private final MetricsConfig config;
   private MetricExporter metricExporter;
+  private OpenTelemetrySdk openTelemetrySdk;
 
   public OtlpMetricsExporterFactory(MetricsConfig config) {
     this.config = config;
@@ -26,20 +27,23 @@ public class OtlpMetricsExporterFactory implements MetricsExporterFactory {
 
   @Override
   public Meter createMeter() {
-    MetricExporter metricExporter = createMetricExporter();
+    if (openTelemetrySdk == null) {
+      MetricExporter exporter = createMetricExporter();
 
-    SdkMeterProvider meterProvider =
-        SdkMeterProvider.builder()
-            .registerMetricReader(
-                PeriodicMetricReader.builder(metricExporter)
-                    .setInterval(Duration.ofSeconds(config.interval()))
-                    .build())
-            .build();
+      SdkMeterProvider meterProvider =
+          SdkMeterProvider.builder()
+              .registerMetricReader(
+                  PeriodicMetricReader.builder(exporter)
+                      .setInterval(Duration.ofSeconds(config.interval()))
+                      .build())
+              .build();
 
-    OpenTelemetrySdk openTelemetry =
-        OpenTelemetrySdk.builder().setMeterProvider(meterProvider).build();
+      openTelemetrySdk = OpenTelemetrySdk.builder().setMeterProvider(meterProvider).build();
+    }
+    return openTelemetrySdk.getMeter("rocksdb-metrics");
+  }
 
-    Meter meter = openTelemetry.getMeter("rocksdb-metrics");
-    return meter;
+  public OpenTelemetrySdk getOpenTelemetrySdk() {
+    return openTelemetrySdk;
   }
 }

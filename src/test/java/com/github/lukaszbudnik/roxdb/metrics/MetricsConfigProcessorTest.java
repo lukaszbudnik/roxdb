@@ -125,4 +125,46 @@ public class MetricsConfigProcessorTest {
     assertEquals(TickerType.values().length, processor.getTickerTypes().size());
     assertEquals(HistogramType.values().length, processor.getHistogramTypes().size());
   }
+
+  @Test
+  void omittedOrNullListsReturnEmptyAndUnknownNamesLogWarnings() {
+    ch.qos.logback.classic.Logger logger =
+        (ch.qos.logback.classic.Logger)
+            org.slf4j.LoggerFactory.getLogger(MetricsConfigProcessor.class);
+    ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+        new ch.qos.logback.core.read.ListAppender<>();
+    appender.start();
+    logger.addAppender(appender);
+    try {
+      MetricsConfigProcessor nullProcessor =
+          new MetricsConfigProcessor(new MetricsConfig("http://localhost:4317", 1, null, null));
+      assertTrue(nullProcessor.getTickerTypes().isEmpty());
+      assertTrue(nullProcessor.getHistogramTypes().isEmpty());
+
+      MetricsConfigProcessor nullConfigProcessor = new MetricsConfigProcessor(null);
+      assertTrue(nullConfigProcessor.getTickerTypes().isEmpty());
+      assertTrue(nullConfigProcessor.getHistogramTypes().isEmpty());
+
+      List<String> tickersWithTypo =
+          new ArrayList<>(Arrays.asList("BLOCK_CACHE_HIT", "  ", "TYPO_TICKER", null));
+      List<String> histogramsWithTypo =
+          new ArrayList<>(Arrays.asList("DB_GET", "", "TYPO_HISTOGRAM", null));
+      MetricsConfigProcessor typoProcessor =
+          new MetricsConfigProcessor(
+              new MetricsConfig("http://localhost:4317", 1, tickersWithTypo, histogramsWithTypo));
+      assertEquals(List.of(TickerType.BLOCK_CACHE_HIT), typoProcessor.getTickerTypes());
+      assertEquals(List.of(HistogramType.DB_GET), typoProcessor.getHistogramTypes());
+
+      List<String> warnings =
+          appender.list.stream()
+              .filter(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN)
+              .map(ch.qos.logback.classic.spi.ILoggingEvent::getFormattedMessage)
+              .toList();
+      assertTrue(warnings.stream().anyMatch(m -> m.contains("TYPO_TICKER")));
+      assertTrue(warnings.stream().anyMatch(m -> m.contains("TYPO_HISTOGRAM")));
+      assertTrue(warnings.stream().anyMatch(m -> m.contains("blank")));
+    } finally {
+      logger.detachAppender(appender);
+    }
+  }
 }

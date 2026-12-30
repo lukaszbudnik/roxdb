@@ -39,4 +39,24 @@ histograms:
     assertEquals(1, config.histograms().size());
     assertEquals("*", config.histograms().get(0));
   }
+
+  @Test
+  void readConfigWithOmittedTickersAndHistograms() throws IOException {
+    Path metricsConfig = tempDir.resolve("minimal.yaml");
+    Files.writeString(
+        metricsConfig,
+        """
+        otlpEndpoint: http://localhost:4317
+        interval: 5
+        """);
+
+    MetricsConfig config = new MetricsConfigReader().readConfig(metricsConfig.toString());
+    assertNotNull(config);
+    assertNull(config.tickers());
+    assertNull(config.histograms());
+
+    MetricsConfigProcessor processor = new MetricsConfigProcessor(config);
+    assertTrue(processor.getTickerTypes().isEmpty());
+    assertTrue(processor.getHistogramTypes().isEmpty());
+  }
 }

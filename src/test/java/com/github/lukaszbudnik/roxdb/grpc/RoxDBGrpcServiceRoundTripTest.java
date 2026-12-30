@@ -327,7 +327,8 @@ class RoxDBGrpcServiceRoundTripTest {
     assertEquals(8, responses.size());
     assertEquals("invalid-expr", responses.get(0).getCorrelationId());
     assertTrue(responses.get(0).hasErrors());
-    assertEquals(0, responses.get(0).getErrors().getError(0).getCode());
+    assertEquals(
+        Status.Code.INVALID_ARGUMENT.value(), responses.get(0).getErrors().getError(0).getCode());
     assertEquals("put-if-absent", responses.get(1).getCorrelationId());
     assertTrue(responses.get(1).hasPutItemResponse());
     assertEquals("put-duplicate", responses.get(2).getCorrelationId());
@@ -483,9 +484,10 @@ class RoxDBGrpcServiceRoundTripTest {
                     .build()));
 
     assertEquals(13, followUp.size());
+    int invalidArg = Status.Code.INVALID_ARGUMENT.value();
     assertTrue(followUp.get(0).getGetItemResponse().hasItemNotFound());
-    assertEquals(0, followUp.get(1).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(2).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(1).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(2).getErrors().getError(0).getCode());
     assertTrue(followUp.get(3).hasPutItemResponse());
     assertTrue(followUp.get(4).hasUpdateItemResponse());
     assertEquals(
@@ -493,11 +495,11 @@ class RoxDBGrpcServiceRoundTripTest {
     assertTrue(followUp.get(6).hasTransactWriteItemsResponse());
     assertEquals(
         Status.Code.FAILED_PRECONDITION.value(), followUp.get(7).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(8).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(9).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(10).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(11).getErrors().getError(0).getCode());
-    assertEquals(0, followUp.get(12).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(8).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(9).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(10).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(11).getErrors().getError(0).getCode());
+    assertEquals(invalidArg, followUp.get(12).getErrors().getError(0).getCode());
     assertEquals(List.of("default", "docs"), columnFamilyNames());
   }
 

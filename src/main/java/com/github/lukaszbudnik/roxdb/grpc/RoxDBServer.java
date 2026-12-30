@@ -5,10 +5,12 @@ import com.github.lukaszbudnik.roxdb.v1.RoxDBGrpc;
 import com.google.common.base.Strings;
 import io.grpc.*;
 import io.grpc.health.v1.HealthCheckResponse.ServingStatus;
+import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionServiceV1;
 import java.io.File;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,19 +20,22 @@ public class RoxDBServer {
   private final int port;
   private final RoxDBGrpcService roxDBGrpcService;
   private final Server server;
-  private final HealthService healthService;
+  private final HealthStatusManager healthStatusManager;
+  private final AtomicBoolean stopped = new AtomicBoolean(false);
+  private volatile ServingStatus serviceStatus = ServingStatus.NOT_SERVING;
 
   public RoxDBServer(RoxDBConfig config, RoxDBGrpcService roxDBGrpcService) throws IOException {
     this.port = config.port();
     this.roxDBGrpcService = roxDBGrpcService;
-    this.healthService = new HealthService();
+    this.healthStatusManager = new HealthStatusManager();
+    setServiceStatus(ServingStatus.NOT_SERVING);
 
     ServerCredentials serverCredentials = getServerCredentials(config);
 
     this.server =
         Grpc.newServerBuilderForPort(port, serverCredentials)
             .addService(roxDBGrpcService)
-            .addService(healthService)
+            .addService(healthStatusManager.getHealthService())
             .addService(ProtoReflectionServiceV1.newInstance())
             .build();
   }
@@ -61,6 +66,7 @@ public class RoxDBServer {
   public void start() throws IOException {
     logger.info("Starting server on port {}", port);
 
+    stopped.set(false);
     server.start();
 
     setServiceStatus(ServingStatus.SERVING);
@@ -69,9 +75,13 @@ public class RoxDBServer {
   }
 
   public void stop() throws InterruptedException {
+    if (!stopped.compareAndSet(false, true)) {
+      return;
+    }
     logger.info("Initiating graceful shutdown");
-    server.shutdown();
     setServiceStatus(ServingStatus.NOT_SERVING);
+    healthStatusManager.enterTerminalState();
+    server.shutdown();
     try {
       if (!server.awaitTermination(30, TimeUnit.SECONDS)) {
         logger.warn("Server did not terminate in 30 seconds. Forcing shutdown.");
@@ -90,12 +100,14 @@ public class RoxDBServer {
   }
 
   public ServingStatus getServiceStatus() {
-    String service = RoxDBGrpc.getServiceDescriptor().getName();
-    return healthService.getServiceStatus(service);
+    return serviceStatus;
   }
 
   public void setServiceStatus(ServingStatus servingStatus) {
     String service = RoxDBGrpc.getServiceDescriptor().getName();
-    healthService.setServiceStatus(service, servingStatus);
+    logger.info("Setting {} and overall service status to: {}", service, servingStatus.name());
+    this.serviceStatus = servingStatus;
+    healthStatusManager.setStatus(HealthStatusManager.SERVICE_NAME_ALL_SERVICES, servingStatus);
+    healthStatusManager.setStatus(service, servingStatus);
   }
 }

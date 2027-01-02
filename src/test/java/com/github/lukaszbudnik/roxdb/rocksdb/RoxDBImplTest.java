@@ -1402,6 +1402,15 @@ class RoxDBImplTest {
     Assertions.assertTrue(roxdb.batchWriteItems(List.of()).isEmpty());
     Assertions.assertTrue(roxdb.batchWriteItems(null).isEmpty());
 
+    // Null element in tail of batchWriteItems throws before creating any column family
+    List<BatchWriteOperation> malformed = new ArrayList<>();
+    malformed.add(
+        new BatchWriteOperation.Put(
+            "should_not_exist", new Item(new Key("u", "1"), singleAttribute("a", 1))));
+    malformed.add(null);
+    Assertions.assertThrows(NullPointerException.class, () -> roxdb.batchWriteItems(malformed));
+    Assertions.assertTrue(roxdb.getColumnFamily("should_not_exist").isEmpty());
+
     Key k1 = new Key("u1", "profile");
     Key k2 = new Key("u2", "order");
     Key kMissing = new Key("u9", "missing");

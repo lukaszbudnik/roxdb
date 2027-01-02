@@ -158,31 +158,9 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
 
   private static List<ValidationResult> validateRemoveAttributes(
       ItemRequest.UpdateItem updateItem) {
-    List<String> removals = updateItem.getRemoveAttributesList();
-    if (removals.isEmpty()) {
-      return List.of();
-    }
-    var fields = updateItem.getItem().getAttributes().getFieldsMap();
-    List<ValidationResult> errors = List.of();
-    for (String attr : removals) {
-      if (attr.isEmpty()) {
-        errors =
-            appendErrors(
-                errors,
-                List.of(
-                    new ValidationResult(
-                        false, "Attribute name in remove_attributes cannot be empty")));
-      } else if (fields.containsKey(attr)) {
-        errors =
-            appendErrors(
-                errors,
-                List.of(
-                    new ValidationResult(
-                        false,
-                        "Cannot update and remove the same attribute in one UpdateItem: " + attr)));
-      }
-    }
-    return errors;
+    return TransactionContext.validateRemoveAttributes(
+        updateItem.getItem().getAttributes().getFieldsMap().keySet(),
+        updateItem.getRemoveAttributesList());
   }
 
   private List<ValidationResult> validateBatchGetItems(ItemRequest.BatchGetItems batchGetItems) {
@@ -590,24 +568,23 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
   private void batchWriteItems(
       ItemRequest.BatchWriteItems request, ItemResponse.Builder responseBuilder)
       throws RocksDBException {
-    List<BatchWriteOperation> operations =
-        request.getItemsList().stream()
-            .map(item ->
-                switch (item.getOperationCase()) {
-                  case PUT ->
-                      (BatchWriteOperation)
-                          new BatchWriteOperation.Put(
-                              item.getPut().getTable(),
-                              ProtoUtils.protoToModel(item.getPut().getItem()));
-                  case DELETE ->
-                      new BatchWriteOperation.Delete(
-                          item.getDelete().getTable(),
-                          ProtoUtils.protoToModel(item.getDelete().getKey()));
-                  default ->
-                      throw new IllegalStateException(
-                          "Unexpected batch write operation: " + item.getOperationCase());
-                })
-            .toList();
+    List<BatchWriteOperation> operations = new ArrayList<>(request.getItemsCount());
+    for (ItemRequest.BatchWriteItem item : request.getItemsList()) {
+      switch (item.getOperationCase()) {
+        case PUT ->
+            operations.add(
+                new BatchWriteOperation.Put(
+                    item.getPut().getTable(), ProtoUtils.protoToModel(item.getPut().getItem())));
+        case DELETE ->
+            operations.add(
+                new BatchWriteOperation.Delete(
+                    item.getDelete().getTable(),
+                    ProtoUtils.protoToModel(item.getDelete().getKey())));
+        default ->
+            throw new IllegalStateException(
+                "Unexpected batch write operation: " + item.getOperationCase());
+      }
+    }
     List<Key> modifiedKeys = roxDB.batchWriteItems(operations);
     var batchRespBuilder = ItemResponse.BatchWriteItemsResponse.newBuilder();
     for (Key key : modifiedKeys) {

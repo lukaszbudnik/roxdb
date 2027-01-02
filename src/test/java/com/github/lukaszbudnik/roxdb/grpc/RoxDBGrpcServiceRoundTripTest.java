@@ -785,6 +785,50 @@ class RoxDBGrpcServiceRoundTripTest {
         Status.Code.INVALID_ARGUMENT.value(), responses.get(4).getErrors().getError(0).getCode());
     assertEquals(
         "Invalid batch write operation", responses.get(4).getErrors().getError(0).getMessage());
+
+    // BatchDelete via gRPC removes an existing item across a mixed BatchWriteItems request
+    ItemRequest deleteOrderAndPutTemp =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bw-del")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.BatchDelete.newBuilder()
+                                    .setTable("orders")
+                                    .setKey(orderKey)))
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("users")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(missingKey)
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields("tmp", stringValue("ok")))))))
+            .build();
+    ItemRequest verifyAfterDelete =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bg-after-del")
+            .setBatchGetItems(
+                ItemRequest.BatchGetItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder().setTable("orders").setKey(orderKey))
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder().setTable("users").setKey(missingKey)))
+            .build();
+
+    List<ItemResponse> afterDel = processItems(List.of(deleteOrderAndPutTemp, verifyAfterDelete));
+    assertEquals(2, afterDel.size());
+    assertEquals(2, afterDel.get(0).getBatchWriteItemsResponse().getModifiedKeysCount());
+    assertTrue(afterDel.get(1).getBatchGetItemsResponse().getResults(0).hasItemNotFound());
+    assertEquals(
+        Map.of("tmp", "ok"),
+        ProtoUtils.structToMap(
+            afterDel.get(1).getBatchGetItemsResponse().getResults(1).getItem().getAttributes()));
   }
 
   // sends the requests on one stream and returns the responses in arrival order

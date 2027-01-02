@@ -60,15 +60,10 @@ public class TransactionContext {
       String tableName, Item item, Collection<String> removeAttributes, Condition condition)
       throws RocksDBException {
     Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
-    validateRemoveAttributes(item.attributes(), removals);
+    requireValidRemoveAttributes(item.attributes(), removals);
     CompiledExpression compiled =
         condition == null ? null : ConditionExpressionEvaluator.compile(condition);
-    update(tableName, item, removals, condition, compiled);
-  }
-
-  void update(String tableName, Item item, Condition condition, CompiledExpression compiled)
-      throws RocksDBException {
-    update(tableName, item, List.of(), condition, compiled);
+    updateValidated(tableName, item, removals, condition, compiled);
   }
 
   void update(
@@ -79,7 +74,17 @@ public class TransactionContext {
       CompiledExpression compiled)
       throws RocksDBException {
     Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
-    validateRemoveAttributes(item.attributes(), removals);
+    requireValidRemoveAttributes(item.attributes(), removals);
+    updateValidated(tableName, item, removals, condition, compiled);
+  }
+
+  void updateValidated(
+      String tableName,
+      Item item,
+      Collection<String> removeAttributes,
+      Condition condition,
+      CompiledExpression compiled)
+      throws RocksDBException {
     // exclusive read: concurrent updates of the same item wait for each other instead of
     // upgrading shared locks, which can time out on the write
     ColumnFamilyHandle cfHandle = roxDB.getOrCreateColumnFamily(tableName);
@@ -88,19 +93,38 @@ public class TransactionContext {
     if (condition != null) {
       checkCondition(tableName, item.key(), condition, compiled, existingItem);
     }
-    mergeAndPut(cfHandle, keyBytes, item, removals, existingItem);
+    mergeAndPut(cfHandle, keyBytes, item, removeAttributes, existingItem);
   }
 
-  static void validateRemoveAttributes(
-      Map<String, Object> attributes, Collection<String> removeAttributes) {
+  public static List<ValidationResult> validateRemoveAttributes(
+      java.util.Set<String> updatedAttributes, Collection<String> removeAttributes) {
+    if (removeAttributes == null || removeAttributes.isEmpty()) {
+      return List.of();
+    }
+    List<ValidationResult> errors = null;
     for (String attr : removeAttributes) {
+      String message = null;
       if (attr == null || attr.isEmpty()) {
-        throw new IllegalArgumentException("Attribute name in remove_attributes cannot be empty");
+        message = "Attribute name in remove_attributes cannot be empty";
+      } else if (updatedAttributes != null && updatedAttributes.contains(attr)) {
+        message = "Cannot update and remove the same attribute in one UpdateItem: " + attr;
       }
-      if (attributes != null && attributes.containsKey(attr)) {
-        throw new IllegalArgumentException(
-            "Cannot update and remove the same attribute in one UpdateItem: " + attr);
+      if (message != null) {
+        if (errors == null) {
+          errors = new java.util.ArrayList<>();
+        }
+        errors.add(new ValidationResult(false, message));
       }
+    }
+    return errors == null ? List.of() : errors;
+  }
+
+  static void requireValidRemoveAttributes(
+      Map<String, Object> attributes, Collection<String> removeAttributes) {
+    List<ValidationResult> errors =
+        validateRemoveAttributes(attributes == null ? null : attributes.keySet(), removeAttributes);
+    if (!errors.isEmpty()) {
+      throw new IllegalArgumentException(errors.getFirst().errorMessage());
     }
   }
 

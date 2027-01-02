@@ -226,12 +226,22 @@ public class RoxDBImpl implements RoxDB {
 
   @Override
   public void updateItem(String tableName, Item item, Condition condition) throws RocksDBException {
+    updateItem(tableName, item, List.of(), condition);
+  }
+
+  @Override
+  public void updateItem(
+      String tableName, Item item, Collection<String> removeAttributes, Condition condition)
+      throws RocksDBException {
+    ensureOpen();
+    Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
+    TransactionContext.validateRemoveAttributes(item.attributes(), removals);
     if (condition == null) {
-      updateItem(tableName, item);
+      executeTransaction(txCtx -> txCtx.update(tableName, item, removals, null));
       return;
     }
     CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
-    executeTransaction(txCtx -> txCtx.update(tableName, item, condition, compiled));
+    executeTransaction(txCtx -> txCtx.update(tableName, item, removals, condition, compiled));
   }
 
   // GetItem operation
@@ -480,6 +490,88 @@ public class RoxDBImpl implements RoxDB {
       logger.debug(
           "Deleted {} item(s) in partition {} of {}", writeBatch.count(), partitionKey, tableName);
     }
+  }
+
+  @Override
+  public List<BatchGetResult> batchGetItems(List<TableKey> requests) throws RocksDBException {
+    ensureOpen();
+    if (requests == null || requests.isEmpty()) {
+      return List.of();
+    }
+
+    int size = requests.size();
+    List<Integer> presentIndices = new ArrayList<>(size);
+    List<ColumnFamilyHandle> cfHandles = new ArrayList<>(size);
+    List<byte[]> keyBytesList = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      TableKey req = Objects.requireNonNull(requests.get(i), "Batch get request cannot be null");
+      Objects.requireNonNull(req.tableName(), "Batch get table name cannot be null");
+      Objects.requireNonNull(req.key(), "Batch get key cannot be null");
+      Optional<ColumnFamilyHandle> cf = getColumnFamily(req.tableName());
+      if (cf.isPresent()) {
+        presentIndices.add(i);
+        cfHandles.add(cf.get());
+        keyBytesList.add(SerDeUtils.serializeKey(req.key()));
+      }
+    }
+
+    byte[][] valuesByIndex = new byte[size][];
+    if (!cfHandles.isEmpty()) {
+      List<byte[]> rawValues = db.multiGetAsList(cfHandles, keyBytesList);
+      for (int i = 0; i < presentIndices.size(); i++) {
+        valuesByIndex[presentIndices.get(i)] = rawValues.get(i);
+      }
+    }
+
+    List<BatchGetResult> results = new ArrayList<>(size);
+    for (int i = 0; i < size; i++) {
+      TableKey req = requests.get(i);
+      byte[] raw = valuesByIndex[i];
+      Item item = raw == null ? null : new Item(req.key(), SerDeUtils.deserializeAttributes(raw));
+      results.add(new BatchGetResult(req.tableName(), req.key(), item));
+    }
+    return results;
+  }
+
+  @Override
+  public List<Key> batchWriteItems(List<BatchWriteOperation> operations) throws RocksDBException {
+    ensureOpen();
+    if (operations == null || operations.isEmpty()) {
+      return List.of();
+    }
+
+    List<Key> modifiedKeys = new ArrayList<>(operations.size());
+    try (WriteBatch writeBatch = new WriteBatch()) {
+      for (BatchWriteOperation op : operations) {
+        Objects.requireNonNull(op, "Batch write operation cannot be null");
+        switch (op) {
+          case BatchWriteOperation.Put put -> {
+            Objects.requireNonNull(put.tableName(), "Batch write put table name cannot be null");
+            Objects.requireNonNull(put.item(), "Batch write put item cannot be null");
+            Objects.requireNonNull(put.item().key(), "Batch write put key cannot be null");
+            ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(put.tableName());
+            writeBatch.put(
+                cfHandle,
+                SerDeUtils.serializeKey(put.item().key()),
+                SerDeUtils.serializeAttributes(put.item()));
+            modifiedKeys.add(put.item().key());
+          }
+          case BatchWriteOperation.Delete del -> {
+            Objects.requireNonNull(del.tableName(), "Batch write delete table name cannot be null");
+            Objects.requireNonNull(del.key(), "Batch write delete key cannot be null");
+            Optional<ColumnFamilyHandle> cf = getColumnFamily(del.tableName());
+            if (cf.isPresent()) {
+              writeBatch.delete(cf.get(), SerDeUtils.serializeKey(del.key()));
+            }
+            modifiedKeys.add(del.key());
+          }
+        }
+      }
+      if (writeBatch.count() > 0) {
+        db.write(transactionWriteOptions, writeBatch);
+      }
+    }
+    return modifiedKeys;
   }
 
   @Override

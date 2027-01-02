@@ -1825,4 +1825,78 @@ class RoxDBGrpcServiceTest {
         "Query limit cannot be negative");
     verifyNoInteractions(roxDB);
   }
+
+  @Test
+  void updateRemoveAttributesAndBatchOperationsValidationAndDelegation() throws Exception {
+    ItemRequest invalidUpdate =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-upd")
+            .setUpdateItem(
+                ItemRequest.UpdateItem.newBuilder()
+                    .setTable("users")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(validKey())
+                            .setAttributes(
+                                Struct.newBuilder()
+                                    .putFields(
+                                        "a", Value.newBuilder().setStringValue("1").build())))
+                    .addRemoveAttributes("")
+                    .addRemoveAttributes("a"))
+            .build();
+    ItemRequest invalidBatchGet =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-bg")
+            .setBatchGetItems(
+                ItemRequest.BatchGetItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder()
+                            .setTable("ab")
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk"))))
+            .build();
+    ItemRequest invalidBatchWrite =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-bw")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(ItemRequest.BatchWriteItem.newBuilder())
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("users")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(validKey())
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields(
+                                                        "bad", Value.newBuilder().build())))))
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.BatchDelete.newBuilder()
+                                    .setTable("Default")
+                                    .setKey(validKey()))))
+            .build();
+
+    assertErrors(
+        processItems(invalidUpdate),
+        "bad-upd",
+        "Attribute name in remove_attributes cannot be empty",
+        "Cannot update and remove the same attribute in one UpdateItem: a");
+    assertErrors(
+        processItems(invalidBatchGet),
+        "bad-bg",
+        TABLE_PATTERN_MESSAGE,
+        "Partition key cannot be blank");
+    assertErrors(
+        processItems(invalidBatchWrite),
+        "bad-bw",
+        "Invalid batch write operation",
+        TABLE_RESERVED_MESSAGE,
+        "Unsupported value type: KIND_NOT_SET");
+
+    verifyNoInteractions(roxDB);
+  }
 }

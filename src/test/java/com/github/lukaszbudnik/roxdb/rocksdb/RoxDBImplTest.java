@@ -1301,6 +1301,155 @@ class RoxDBImplTest {
   }
 
   @Test
+  void updateItemWithRemoveAttributesAndConditionsWorksAtomically() throws Exception {
+    Key key = new Key("user#1", "doc");
+    Map<String, Object> initial = new HashMap<>();
+    initial.put("keep", "yes");
+    initial.put("update", "old");
+    initial.put("drop1", "x");
+    initial.put("drop2", "y");
+    roxdb.putItem("docs", new Item(key, initial));
+
+    // Atomically add/update and remove attributes in one call (absent removal is a no-op)
+    Map<String, Object> patch = new HashMap<>();
+    patch.put("update", "new");
+    patch.put("added", 42);
+    roxdb.updateItem(
+        "docs",
+        new Item(key, patch),
+        List.of("drop1", "never_existed"),
+        com.github.lukaszbudnik.roxdb.condition.Condition.of("update == 'old'"));
+
+    Map<String, Object> after1 = roxdb.getItem("docs", key).attributes();
+    Assertions.assertEquals(
+        Map.of("keep", "yes", "update", "new", "added", 42, "drop2", "y"), after1);
+
+    // Conditional removal succeeds when removed attribute existed; now attribute_not_exists is true
+    roxdb.updateItem(
+        "docs",
+        new Item(key, new HashMap<>()),
+        List.of("drop2"),
+        com.github.lukaszbudnik.roxdb.condition.Condition.of("attribute_exists(drop2)"));
+    Assertions.assertFalse(roxdb.getItem("docs", key).attributes().containsKey("drop2"));
+    Assertions.assertThrows(
+        com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException.class,
+        () ->
+            roxdb.updateItem(
+                "docs",
+                new Item(key, new HashMap<>()),
+                List.of("drop1"),
+                com.github.lukaszbudnik.roxdb.condition.Condition.of("attribute_exists(drop2)")));
+
+    // Upsert on missing item with removeAttributes
+    Key missingKey = new Key("user#2", "doc");
+    roxdb.updateItem(
+        "docs", new Item(missingKey, singleAttribute("a", 1)), List.of("missing"), null);
+    Assertions.assertEquals(Map.of("a", 1), roxdb.getItem("docs", missingKey).attributes());
+
+    // Validation errors fail before creating column families
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            roxdb.updateItem("no_tbl", new Item(key, singleAttribute("a", 1)), List.of(""), null));
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            roxdb.updateItem("no_tbl", new Item(key, singleAttribute("a", 1)), List.of("a"), null));
+    Assertions.assertTrue(roxdb.getColumnFamily("no_tbl").isEmpty());
+
+    // Concurrency: 8 threads add a new attribute while removing their own seeded attribute
+    Key sharedKey = new Key("shared", "doc");
+    Map<String, Object> seeded = new HashMap<>();
+    for (int t = 0; t < 8; t++) {
+      seeded.put("old_" + t, t);
+    }
+    roxdb.putItem("docs", new Item(sharedKey, seeded));
+    List<Callable<Void>> tasks = new ArrayList<>();
+    for (int t = 0; t < 8; t++) {
+      final int id = t;
+      tasks.add(() -> {
+        roxdb.updateItem(
+            "docs",
+            new Item(sharedKey, singleAttribute("new_" + id, id)),
+            List.of("old_" + id),
+            null);
+        return null;
+      });
+    }
+    try (ExecutorService executor = Executors.newFixedThreadPool(8)) {
+      runTogether(executor, tasks);
+    }
+    Map<String, Object> finalAttrs = roxdb.getItem("docs", sharedKey).attributes();
+    Assertions.assertEquals(8, finalAttrs.size());
+    for (int t = 0; t < 8; t++) {
+      Assertions.assertFalse(finalAttrs.containsKey("old_" + t));
+      Assertions.assertEquals(t, finalAttrs.get("new_" + t));
+    }
+
+    // Closed DB rejects 4-arg updateItem
+    roxdb.close();
+    Assertions.assertThrows(
+        IllegalStateException.class,
+        () -> roxdb.updateItem("docs", new Item(key, singleAttribute("x", 1)), List.of("y"), null));
+    roxdb = new RoxDBImpl(dbPath.toString());
+  }
+
+  @Test
+  void batchGetAndBatchWriteAcrossMultipleTablesAndPersistence() throws RocksDBException {
+    // Empty batches are no-ops
+    Assertions.assertTrue(roxdb.batchGetItems(List.of()).isEmpty());
+    Assertions.assertTrue(roxdb.batchGetItems(null).isEmpty());
+    Assertions.assertTrue(roxdb.batchWriteItems(List.of()).isEmpty());
+    Assertions.assertTrue(roxdb.batchWriteItems(null).isEmpty());
+
+    Key k1 = new Key("u1", "profile");
+    Key k2 = new Key("u2", "order");
+    Key kMissing = new Key("u9", "missing");
+
+    // BatchWriteItems across two tables mixing Put, Delete, and Delete on non-existent table
+    List<Key> modified =
+        roxdb.batchWriteItems(
+            List.of(
+                new BatchWriteOperation.Put(
+                    "users", new Item(k1, singleAttribute("name", "Alice"))),
+                new BatchWriteOperation.Put("orders", new Item(k2, singleAttribute("total", 99))),
+                new BatchWriteOperation.Put("users", new Item(kMissing, singleAttribute("tmp", 1))),
+                new BatchWriteOperation.Delete("users", kMissing),
+                new BatchWriteOperation.Delete("never_created", kMissing)));
+    Assertions.assertEquals(List.of(k1, k2, kMissing, kMissing, kMissing), modified);
+    Assertions.assertTrue(roxdb.getColumnFamily("never_created").isEmpty());
+
+    // BatchGetItems preserves 1:1 request order and does not create CF for unknown table
+    List<BatchGetResult> got =
+        roxdb.batchGetItems(
+            List.of(
+                new TableKey("orders", k2),
+                new TableKey("never_created", k1),
+                new TableKey("users", k1),
+                new TableKey("users", kMissing)));
+    Assertions.assertEquals(4, got.size());
+    Assertions.assertEquals("orders", got.get(0).tableName());
+    Assertions.assertEquals(Map.of("total", 99), got.get(0).item().attributes());
+    Assertions.assertEquals("never_created", got.get(1).tableName());
+    Assertions.assertNull(got.get(1).item());
+    Assertions.assertEquals("users", got.get(2).tableName());
+    Assertions.assertEquals(Map.of("name", "Alice"), got.get(2).item().attributes());
+    Assertions.assertEquals("users", got.get(3).tableName());
+    Assertions.assertNull(got.get(3).item());
+    Assertions.assertTrue(roxdb.getColumnFamily("never_created").isEmpty());
+
+    // Reopen verifies durability and closed DB rejects batch ops
+    roxdb.close();
+    Assertions.assertThrows(IllegalStateException.class, () -> roxdb.batchGetItems(List.of()));
+    Assertions.assertThrows(IllegalStateException.class, () -> roxdb.batchWriteItems(List.of()));
+    roxdb = new RoxDBImpl(dbPath.toString());
+    List<BatchGetResult> afterReopen =
+        roxdb.batchGetItems(List.of(new TableKey("users", k1), new TableKey("orders", k2)));
+    Assertions.assertEquals(Map.of("name", "Alice"), afterReopen.get(0).item().attributes());
+    Assertions.assertEquals(Map.of("total", 99), afterReopen.get(1).item().attributes());
+  }
+
+  @Test
   void closeReleasesOpenedAndCreatedHandles() throws RocksDBException {
     ColumnFamilyHandle defaultHandle = roxdb.getColumnFamily("default").orElseThrow();
     ColumnFamilyHandle ordersHandle = roxdb.getOrCreateColumnFamily("orders");

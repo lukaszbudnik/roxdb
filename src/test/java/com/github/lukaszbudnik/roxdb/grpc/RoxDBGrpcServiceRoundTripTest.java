@@ -664,6 +664,129 @@ class RoxDBGrpcServiceRoundTripTest {
     assertEquals(1, delAndVerify.get(3).getQueryResponse().getItemsQueryResult().getItemsCount());
   }
 
+  @Test
+  void attributeRemovalAndBatchOperationsRoundTripAcrossTables() throws Exception {
+    Key userKey = Key.newBuilder().setPartitionKey("u1").setSortKey("profile").build();
+    Key orderKey = Key.newBuilder().setPartitionKey("u1").setSortKey("order#1").build();
+    Key missingKey = Key.newBuilder().setPartitionKey("u9").setSortKey("none").build();
+
+    ItemRequest batchWrite =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bw-1")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("users")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(userKey)
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields("name", stringValue("Alice"))
+                                                    .putFields(
+                                                        "legacy", stringValue("remove-me"))))))
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("orders")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(orderKey)
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields("status", stringValue("PAID")))))))
+            .build();
+
+    ItemRequest updateAndRemove =
+        ItemRequest.newBuilder()
+            .setCorrelationId("upd-rm")
+            .setUpdateItem(
+                ItemRequest.UpdateItem.newBuilder()
+                    .setTable("users")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(userKey)
+                            .setAttributes(
+                                Struct.newBuilder().putFields("tier", stringValue("PRO"))))
+                    .addRemoveAttributes("legacy"))
+            .build();
+
+    ItemRequest txUpdateRemove =
+        ItemRequest.newBuilder()
+            .setCorrelationId("tx-upd-rm")
+            .setTransactWriteItems(
+                ItemRequest.TransactWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.TransactWriteItem.newBuilder()
+                            .setUpdate(
+                                ItemRequest.UpdateItem.newBuilder()
+                                    .setTable("orders")
+                                    .setConditionExpression("status == 'PAID'")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(orderKey)
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields(
+                                                        "shipped",
+                                                        Value.newBuilder()
+                                                            .setBoolValue(true)
+                                                            .build())))
+                                    .addRemoveAttributes("status"))))
+            .build();
+
+    ItemRequest batchGet =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bg-1")
+            .setBatchGetItems(
+                ItemRequest.BatchGetItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder().setTable("users").setKey(userKey))
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder().setTable("orders").setKey(orderKey))
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder()
+                            .setTable("unknown_tbl")
+                            .setKey(missingKey)))
+            .build();
+
+    ItemRequest invalidBatch =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-bw")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(ItemRequest.BatchWriteItem.newBuilder()))
+            .build();
+
+    List<ItemResponse> responses =
+        processItems(List.of(batchWrite, updateAndRemove, txUpdateRemove, batchGet, invalidBatch));
+    assertEquals(5, responses.size());
+    assertEquals(2, responses.get(0).getBatchWriteItemsResponse().getModifiedKeysCount());
+    assertTrue(responses.get(1).hasUpdateItemResponse());
+    assertTrue(responses.get(2).hasTransactWriteItemsResponse());
+
+    ItemResponse.BatchGetItemsResponse bgResp = responses.get(3).getBatchGetItemsResponse();
+    assertEquals(3, bgResp.getResultsCount());
+    assertEquals(
+        Map.of("name", "Alice", "tier", "PRO"),
+        ProtoUtils.structToMap(bgResp.getResults(0).getItem().getAttributes()));
+    assertEquals(
+        Map.of("shipped", true),
+        ProtoUtils.structToMap(bgResp.getResults(1).getItem().getAttributes()));
+    assertTrue(bgResp.getResults(2).hasItemNotFound());
+    assertEquals(List.of("default", "orders", "users"), columnFamilyNames());
+
+    assertTrue(responses.get(4).hasErrors());
+    assertEquals(
+        Status.Code.INVALID_ARGUMENT.value(), responses.get(4).getErrors().getError(0).getCode());
+    assertEquals(
+        "Invalid batch write operation", responses.get(4).getErrors().getError(0).getMessage());
+  }
+
   // sends the requests on one stream and returns the responses in arrival order
   private List<ItemResponse> processItems(List<ItemRequest> requests) throws Exception {
     List<ItemResponse> responses = new CopyOnWriteArrayList<>();

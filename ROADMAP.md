@@ -184,7 +184,7 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - [x] `TransactWriteItems` rolls back all operations in the transaction when any item's condition fails, and in-process gRPC `ProcessItems` tests verify `ItemResponse.Errors` (`code = 9` on failed conditions, `code = 0` on invalid syntax) while keeping the stream open for subsequent requests.
 - [x] Unconditional `PutItem`, `UpdateItem`, `DeleteItem`, and `TransactWriteItems` requests remain 100% backward compatible, and [README.md](README.md) documents condition expression syntax, examples, and removes "conditional writes" from **Current Limitations**.
 
-### 2.4 Attribute removal & batch operations ⬜
+### 2.4 Attribute removal & batch operations ✅ (2027-01-02)
 
 **Problem:** `UpdateItem` currently only merges new or updated attributes and cannot remove existing attributes from an item, and callers reading or writing many items must send individual operations instead of batched `BatchGetItems` / `BatchWriteItems` requests.
 
@@ -193,8 +193,8 @@ Status legend: ⬜ todo · 🟨 in progress · ✅ (YYYY-MM-DD) done · ⏸️ p
 - Add `BatchGetItems` (using RocksDB `multiGetAsList`) and `BatchWriteItems` (using RocksDB `WriteBatch`).
 
 **Acceptance criteria:**
-- [ ] `UpdateItem` atomically adds/updates and removes specified attributes.
-- [ ] `BatchGetItems` and `BatchWriteItems` tests pass across multiple tables.
+- [x] `UpdateItem` atomically adds/updates and removes specified attributes.
+- [x] `BatchGetItems` and `BatchWriteItems` tests pass across multiple tables.
 
 ---
 

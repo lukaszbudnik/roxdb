@@ -46,7 +46,7 @@ RoxDB is an early, experimental single-node server — not a drop-in production 
 
 - **Single-node only:** Embedded RocksDB on local disk/PVC; no clustering or replication.
 - **gRPC streaming API only:** Only `RoxDB.ProcessItems` bidirectional streaming is implemented today (no unary RPCs or AWS DynamoDB HTTP JSON compatibility yet).
-- **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI), TTL, or attribute removal in `UpdateItem` (merge/upsert only).
+- **Subset of DynamoDB features:** No Global/Local Secondary Indexes (GSI/LSI) or TTL.
 
 ## ⚖️ How it compares
 
@@ -277,6 +277,67 @@ EOM
 
 </details>
 
+<details>
+<summary>Attribute removal &amp; batch operations example (UpdateItem remove_attributes, BatchWriteItems, BatchGetItems)</summary>
+
+```bash
+grpcurl -d @ -plaintext ${ROXDB_ENDPOINT} com.github.lukaszbudnik.roxdb.v1.RoxDB/ProcessItems << 'EOM'
+{
+  "correlation_id": "batch-write-1",
+  "batch_write_items": {
+    "items": [
+      {
+        "put": {
+          "table": "users",
+          "item": {
+            "key": { "partition_key": "user#1", "sort_key": "profile" },
+            "attributes": { "name": "Alice", "legacy_flag": true }
+          }
+        }
+      },
+      {
+        "put": {
+          "table": "orders",
+          "item": {
+            "key": { "partition_key": "user#1", "sort_key": "order#0001" },
+            "attributes": { "status": "PAID" }
+          }
+        }
+      }
+    ]
+  }
+}
+{
+  "correlation_id": "update-remove-1",
+  "update_item": {
+    "table": "users",
+    "item": {
+      "key": { "partition_key": "user#1", "sort_key": "profile" },
+      "attributes": { "tier": "PRO" }
+    },
+    "remove_attributes": ["legacy_flag"]
+  }
+}
+{
+  "correlation_id": "batch-get-1",
+  "batch_get_items": {
+    "items": [
+      {
+        "table": "users",
+        "key": { "partition_key": "user#1", "sort_key": "profile" }
+      },
+      {
+        "table": "orders",
+        "key": { "partition_key": "user#1", "sort_key": "order#0001" }
+      }
+    ]
+  }
+}
+EOM
+```
+
+</details>
+
 ## 🧩 Core Concepts
 
 - **Tables & Column Families:** Each logical `table` maps 1:1 to a RocksDB Column Family. `PutItem`, `UpdateItem`, and `TransactWriteItems` create the column family of a table that does not exist yet. A `put`, `update`, or `delete` item of `TransactWriteItems` does so too. The Java engine's transactional `get` can also create a missing table, but gRPC clients cannot send a `get` item. Non-transactional `GetItem` and `Query` on a table that does not exist return not-found or an empty list. Non-transactional `DeleteItem` on such a table returns the requested key as usual, removes nothing, and creates no column family. A table name must be 3-255 characters from letters, digits, `_`, `.`, and `-`, and must not be `default` in any letter case (`Default` and `DEFAULT` are rejected too). Any other name makes the request return `ItemResponse.Errors`, and nothing is written. A column family already on disk with a name that breaks this rule is kept as is: it is never deleted or renamed, but requests for it return `ItemResponse.Errors`, so its items are not reachable over gRPC. Rolling back to the previous release makes them reachable again. See [ROADMAP.md](ROADMAP.md), item 1.2.
@@ -284,8 +345,10 @@ EOM
 - **Dynamic Attributes:** Attributes use `google.protobuf.Struct` (`string`, `number`, `boolean`, `null`, nested objects, lists). *(Downgrade note: releases before the fix for [ROADMAP.md](ROADMAP.md) item 1.1 cannot read items that contain lists. On such a release, every operation that reads a list item fails with `Status.INTERNAL`: `GetItem` and `UpdateItem` of that item, `update` of it in `TransactWriteItems`, and any `Query` that reaches it. Items without lists keep the same stored bytes, so older releases still read them. Downgrade is safe only if no list item was written. Otherwise, first delete those items with `DeleteItem`, which never reads the stored value, or rewrite them without lists. To recover from a downgrade that already fails, redeploy a release with the fix: it reads both old and new items.)*
 - **Operations ([roxdb.proto](src/main/proto/roxdb.proto)):**
   - `PutItem`: inserts or completely replaces the item at `(partition_key, sort_key)`.
-  - `UpdateItem`: atomically merges provided attributes into the existing item inside a RocksDB `TransactionDB` transaction with exclusive locking (preventing lost updates under concurrency), or creates the item if it does not exist (upsert semantics; removing attributes is not supported yet).
+  - `UpdateItem`: atomically merges provided attributes into the existing item inside a RocksDB `TransactionDB` transaction with exclusive locking (preventing lost updates under concurrency), or creates the item if it does not exist (upsert semantics). Optional `remove_attributes` atomically removes existing attributes in the same call (empty names and attributes both updated and removed in one request return `ItemResponse.Errors` with `code = 3`).
   - `GetItem`: returns the `Item` or `ItemNotFound`.
+  - `BatchGetItems`: reads multiple `(table, key)` pairs across one or more tables in a single RocksDB `multiGetAsList` call, returning results in request order (`item` or `item_not_found`) without creating column families for unknown tables.
+  - `BatchWriteItems`: applies a mixed batch of `put` and `delete` operations across one or more tables atomically via RocksDB `WriteBatch` (deletes on unknown tables are no-ops and do not create column families).
   - `DeleteItem`: deletes a single item by exact key.
   - `DeleteByPartition`: deletes all items belonging to a `partition_key` in a table without affecting sibling partitions (e.g. deleting `user#1` leaves `user#10` and `user#2` intact) and without creating a column family if the table does not exist. Because RocksDB `PessimisticTransactionDB` does not support `DeleteRangeCF`, it scans only keys in `[partitionKey + U+001F, partitionKey + U+0020)` via `iterateUpperBound` and removes them atomically with a `WriteBatch`.
   - `Query`: scans a `partition_key` in ascending (or descending when `reverse: true`) UTF-8 byte `sort_key` order with an optional `sort_key_range` (`start` and/or `end`, each `INCLUSIVE` or `EXCLUSIVE`) up to `limit` items. Peeks one item past `limit` and returns `last_evaluated_key` in `QueryResponse` when more items remain (pass it back as an `EXCLUSIVE` `start` boundary for forward pagination, or `EXCLUSIVE` `end` boundary for reverse pagination). Omitting `limit` (or sending `limit: 0`) returns up to `ROXDB_QUERY_DEFAULT_LIMIT` items (`100` by default); positive limits above `ROXDB_QUERY_MAX_LIMIT` (`1000` by default) are capped at that maximum; negative limits return `ItemResponse.Errors` (`code = 3`). *(Behavioral note: releases before [ROADMAP.md](ROADMAP.md) item 1.3 returned 0 items when `limit` was `0` and did not cap large limits — set `ROXDB_QUERY_MAX_LIMIT` if your workload requests pages larger than `1000`.)*

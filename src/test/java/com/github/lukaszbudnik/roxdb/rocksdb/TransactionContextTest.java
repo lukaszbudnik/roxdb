@@ -251,6 +251,33 @@ class TransactionContextTest {
     verify(transaction, times(1)).delete(eq(columnFamily), any(byte[].class));
   }
 
+  @Test
+  void updateWithRemoveAttributesValidatesAndMergesAtomically() throws RocksDBException {
+    Map<String, Object> existing = new HashMap<>();
+    existing.put("keep", "v1");
+    existing.put("drop", "bye");
+    stubGetForUpdate(true, SerDeUtils.serializeAttributes(new Item(KEY, existing)));
+
+    Map<String, Object> patch = new HashMap<>();
+    patch.put("added", "new");
+    context.update(TABLE, new Item(KEY, patch), java.util.List.of("drop", "absent"), null);
+    assertReadOptionsOwnedDuringCallAndClosedAfter();
+
+    org.mockito.ArgumentCaptor<byte[]> valueCaptor =
+        org.mockito.ArgumentCaptor.forClass(byte[].class);
+    verify(transaction).put(eq(columnFamily), any(byte[].class), valueCaptor.capture());
+    assertEquals(
+        Map.of("keep", "v1", "added", "new"),
+        SerDeUtils.deserializeAttributes(valueCaptor.getValue()));
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> context.update(TABLE, new Item(KEY, patch), java.util.List.of(""), null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> context.update(TABLE, new Item(KEY, patch), java.util.List.of("added"), null));
+  }
+
   private void assertReadOptionsOwnedDuringCallAndClosedAfter() {
     assertTrue(readOptionsOwnedDuringCall, "ReadOptions must be open during the native read");
     assertFalse(capturedReadOptions.isOwningHandle(), "ReadOptions must be closed after the read");

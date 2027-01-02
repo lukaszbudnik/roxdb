@@ -29,6 +29,8 @@ message ItemRequest {
     Query query = 7;
     TransactWriteItems transact_write_items = 8;  // New operation
     DeleteByPartition delete_by_partition = 9;
+    BatchGetItems batch_get_items = 10;
+    BatchWriteItems batch_write_items = 11;
   }
 
   message PutItem {
@@ -43,6 +45,7 @@ message ItemRequest {
     Item item = 2;
     optional string condition_expression = 3;
     optional google.protobuf.Struct condition_params = 4;
+    repeated string remove_attributes = 5;
   }
 
   message GetItem {
@@ -68,6 +71,36 @@ message ItemRequest {
   message DeleteByPartition {
     string table = 1;
     string partition_key = 2;
+  }
+
+  message BatchGetItem {
+    string table = 1;
+    Key key = 2;
+  }
+
+  message BatchGetItems {
+    repeated BatchGetItem items = 1;
+  }
+
+  message BatchPut {
+    string table = 1;
+    Item item = 2;
+  }
+
+  message BatchDelete {
+    string table = 1;
+    Key key = 2;
+  }
+
+  message BatchWriteItem {
+    oneof operation {
+      BatchPut put = 1;
+      BatchDelete delete = 2;
+    }
+  }
+
+  message BatchWriteItems {
+    repeated BatchWriteItem items = 1;
   }
 
   enum RangeType {
@@ -109,6 +142,8 @@ message ItemResponse {
     QueryResponse query_response = 7;
     TransactWriteItemsResponse transact_write_items_response = 8;
     DeleteByPartitionResponse delete_by_partition_response = 9;
+    BatchGetItemsResponse batch_get_items_response = 10;
+    BatchWriteItemsResponse batch_write_items_response = 11;
   }
 
   message Errors {
@@ -145,6 +180,22 @@ message ItemResponse {
 
   message DeleteByPartitionResponse {
     string partition_key = 1;
+  }
+
+  message BatchGetItemResult {
+    string table = 1;
+    oneof result {
+      Item item = 2;
+      GetItemResponse.ItemNotFound item_not_found = 3;
+    }
+  }
+
+  message BatchGetItemsResponse {
+    repeated BatchGetItemResult results = 1;
+  }
+
+  message BatchWriteItemsResponse {
+    repeated Key modified_keys = 1;
   }
 
   message PutItemResponse {

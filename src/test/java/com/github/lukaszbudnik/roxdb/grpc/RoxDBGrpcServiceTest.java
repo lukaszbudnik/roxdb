@@ -1825,4 +1825,153 @@ class RoxDBGrpcServiceTest {
         "Query limit cannot be negative");
     verifyNoInteractions(roxDB);
   }
+
+  @Test
+  void updateRemoveAttributesAndBatchOperationsValidationAndDelegation() throws Exception {
+    ItemRequest invalidUpdate =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-upd")
+            .setUpdateItem(
+                ItemRequest.UpdateItem.newBuilder()
+                    .setTable("users")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(validKey())
+                            .setAttributes(
+                                Struct.newBuilder()
+                                    .putFields(
+                                        "a", Value.newBuilder().setStringValue("1").build())))
+                    .addRemoveAttributes("")
+                    .addRemoveAttributes("a"))
+            .build();
+    ItemRequest invalidBatchGet =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-bg")
+            .setBatchGetItems(
+                ItemRequest.BatchGetItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder()
+                            .setTable("ab")
+                            .setKey(Key.newBuilder().setPartitionKey("").setSortKey("sk"))))
+            .build();
+    ItemRequest invalidBatchWrite =
+        ItemRequest.newBuilder()
+            .setCorrelationId("bad-bw")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(ItemRequest.BatchWriteItem.newBuilder())
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("users")
+                                    .setItem(
+                                        Item.newBuilder()
+                                            .setKey(validKey())
+                                            .setAttributes(
+                                                Struct.newBuilder()
+                                                    .putFields(
+                                                        "bad", Value.newBuilder().build())))))
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.BatchDelete.newBuilder()
+                                    .setTable("Default")
+                                    .setKey(validKey()))))
+            .build();
+
+    assertErrors(
+        processItems(invalidUpdate),
+        "bad-upd",
+        "Attribute name in remove_attributes cannot be empty",
+        "Cannot update and remove the same attribute in one UpdateItem: a");
+    assertErrors(
+        processItems(invalidBatchGet),
+        "bad-bg",
+        TABLE_PATTERN_MESSAGE,
+        "Partition key cannot be blank");
+    assertErrors(
+        processItems(invalidBatchWrite),
+        "bad-bw",
+        "Invalid batch write operation",
+        TABLE_RESERVED_MESSAGE,
+        "Unsupported value type: KIND_NOT_SET");
+
+    verifyNoInteractions(roxDB);
+
+    // Valid requests delegate accurately to RoxDB (including remove_attributes, BatchGet,
+    // BatchPut, and BatchDelete)
+    com.github.lukaszbudnik.roxdb.rocksdb.Key modelKey =
+        new com.github.lukaszbudnik.roxdb.rocksdb.Key("pk1", "sk1");
+    com.github.lukaszbudnik.roxdb.rocksdb.Key deleteKey =
+        new com.github.lukaszbudnik.roxdb.rocksdb.Key("pk2", "sk2");
+    when(roxDB.batchGetItems(List.of(new TableKey("users", modelKey))))
+        .thenReturn(List.of(new BatchGetResult("users", modelKey, null)));
+    when(roxDB.batchWriteItems(any())).thenReturn(List.of(modelKey, deleteKey));
+
+    ItemRequest validUpdate =
+        ItemRequest.newBuilder()
+            .setCorrelationId("ok-upd")
+            .setUpdateItem(
+                ItemRequest.UpdateItem.newBuilder()
+                    .setTable("users")
+                    .setItem(
+                        Item.newBuilder()
+                            .setKey(validKey())
+                            .setAttributes(
+                                Struct.newBuilder()
+                                    .putFields(
+                                        "a", Value.newBuilder().setStringValue("1").build())))
+                    .addRemoveAttributes("old"))
+            .build();
+    ItemRequest validBatchGet =
+        ItemRequest.newBuilder()
+            .setCorrelationId("ok-bg")
+            .setBatchGetItems(
+                ItemRequest.BatchGetItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchGetItem.newBuilder().setTable("users").setKey(validKey())))
+            .build();
+    ItemRequest validBatchWrite =
+        ItemRequest.newBuilder()
+            .setCorrelationId("ok-bw")
+            .setBatchWriteItems(
+                ItemRequest.BatchWriteItems.newBuilder()
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setPut(
+                                ItemRequest.BatchPut.newBuilder()
+                                    .setTable("users")
+                                    .setItem(validItem())))
+                    .addItems(
+                        ItemRequest.BatchWriteItem.newBuilder()
+                            .setDelete(
+                                ItemRequest.BatchDelete.newBuilder()
+                                    .setTable("orders")
+                                    .setKey(
+                                        Key.newBuilder()
+                                            .setPartitionKey("pk2")
+                                            .setSortKey("sk2")))))
+            .build();
+
+    List<ItemResponse> okResponses = processItems(validUpdate, validBatchGet, validBatchWrite);
+    assertEquals(3, okResponses.size());
+    assertTrue(okResponses.get(0).hasUpdateItemResponse());
+    assertTrue(okResponses.get(1).getBatchGetItemsResponse().getResults(0).hasItemNotFound());
+    assertEquals(2, okResponses.get(2).getBatchWriteItemsResponse().getModifiedKeysCount());
+
+    verify(roxDB)
+        .updateItem(
+            eq("users"),
+            eq(new com.github.lukaszbudnik.roxdb.rocksdb.Item(modelKey, Map.of("a", "1"))),
+            eq(List.of("old")),
+            eq(null));
+    verify(roxDB).batchGetItems(List.of(new TableKey("users", modelKey)));
+    verify(roxDB)
+        .batchWriteItems(
+            List.of(
+                new BatchWriteOperation.Put(
+                    "users", new com.github.lukaszbudnik.roxdb.rocksdb.Item(modelKey, Map.of())),
+                new BatchWriteOperation.Delete("orders", deleteKey)));
+  }
 }

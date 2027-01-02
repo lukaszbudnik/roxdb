@@ -5,7 +5,9 @@ import com.github.lukaszbudnik.roxdb.condition.ConditionCheckFailedException;
 import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator;
 import com.github.lukaszbudnik.roxdb.condition.ConditionExpressionEvaluator.CompiledExpression;
 import java.nio.charset.StandardCharsets;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.rocksdb.ColumnFamilyHandle;
 import org.rocksdb.ReadOptions;
@@ -47,16 +49,41 @@ public class TransactionContext {
   }
 
   public void update(String tableName, Item item) throws RocksDBException {
-    update(tableName, item, null);
+    update(tableName, item, List.of(), null);
   }
 
   public void update(String tableName, Item item, Condition condition) throws RocksDBException {
-    CompiledExpression compiled =
-        condition == null ? null : ConditionExpressionEvaluator.compile(condition);
-    update(tableName, item, condition, compiled);
+    update(tableName, item, List.of(), condition);
   }
 
-  void update(String tableName, Item item, Condition condition, CompiledExpression compiled)
+  public void update(
+      String tableName, Item item, Collection<String> removeAttributes, Condition condition)
+      throws RocksDBException {
+    Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
+    requireValidRemoveAttributes(item.attributes(), removals);
+    CompiledExpression compiled =
+        condition == null ? null : ConditionExpressionEvaluator.compile(condition);
+    updateValidated(tableName, item, removals, condition, compiled);
+  }
+
+  void update(
+      String tableName,
+      Item item,
+      Collection<String> removeAttributes,
+      Condition condition,
+      CompiledExpression compiled)
+      throws RocksDBException {
+    Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
+    requireValidRemoveAttributes(item.attributes(), removals);
+    updateValidated(tableName, item, removals, condition, compiled);
+  }
+
+  void updateValidated(
+      String tableName,
+      Item item,
+      Collection<String> removeAttributes,
+      Condition condition,
+      CompiledExpression compiled)
       throws RocksDBException {
     // exclusive read: concurrent updates of the same item wait for each other instead of
     // upgrading shared locks, which can time out on the write
@@ -66,7 +93,39 @@ public class TransactionContext {
     if (condition != null) {
       checkCondition(tableName, item.key(), condition, compiled, existingItem);
     }
-    mergeAndPut(cfHandle, keyBytes, item, existingItem);
+    mergeAndPut(cfHandle, keyBytes, item, removeAttributes, existingItem);
+  }
+
+  public static List<ValidationResult> validateRemoveAttributes(
+      java.util.Set<String> updatedAttributes, Collection<String> removeAttributes) {
+    if (removeAttributes == null || removeAttributes.isEmpty()) {
+      return List.of();
+    }
+    List<ValidationResult> errors = null;
+    for (String attr : removeAttributes) {
+      String message = null;
+      if (attr == null || attr.isEmpty()) {
+        message = "Attribute name in remove_attributes cannot be empty";
+      } else if (updatedAttributes != null && updatedAttributes.contains(attr)) {
+        message = "Cannot update and remove the same attribute in one UpdateItem: " + attr;
+      }
+      if (message != null) {
+        if (errors == null) {
+          errors = new java.util.ArrayList<>();
+        }
+        errors.add(new ValidationResult(false, message));
+      }
+    }
+    return errors == null ? List.of() : errors;
+  }
+
+  static void requireValidRemoveAttributes(
+      Map<String, Object> attributes, Collection<String> removeAttributes) {
+    List<ValidationResult> errors =
+        validateRemoveAttributes(attributes == null ? null : attributes.keySet(), removeAttributes);
+    if (!errors.isEmpty()) {
+      throw new IllegalArgumentException(errors.getFirst().errorMessage());
+    }
   }
 
   public void delete(String tableName, Key key) throws RocksDBException {
@@ -132,22 +191,19 @@ public class TransactionContext {
   }
 
   private void mergeAndPut(
-      ColumnFamilyHandle cfHandle, byte[] keyBytes, Item item, Item existingItem)
+      ColumnFamilyHandle cfHandle,
+      byte[] keyBytes,
+      Item item,
+      Collection<String> removeAttributes,
+      Item existingItem)
       throws RocksDBException {
-    if (existingItem == null) {
-      // If item doesn't exist, perform a put operation
-      putRaw(cfHandle, keyBytes, item);
-      return;
-    }
-
-    // Merge existing and new attributes
-    Map<String, Object> mergedAttributes = new HashMap<>(existingItem.attributes());
+    Map<String, Object> mergedAttributes =
+        existingItem == null ? new HashMap<>() : new HashMap<>(existingItem.attributes());
     mergedAttributes.putAll(item.attributes());
-
-    // Create new item with merged attributes
-    Item updatedItem = new Item(item.key(), mergedAttributes);
-
-    putRaw(cfHandle, keyBytes, updatedItem);
+    for (String attr : removeAttributes) {
+      mergedAttributes.remove(attr);
+    }
+    putRaw(cfHandle, keyBytes, new Item(item.key(), mergedAttributes));
   }
 
   private Item readForCondition(

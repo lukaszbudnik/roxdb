@@ -125,7 +125,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               validateStruct(itemRequest.getUpdateItem().getItem().getAttributes()),
               itemRequest.getUpdateItem().hasConditionParams()
                   ? validateStruct(itemRequest.getUpdateItem().getConditionParams())
-                  : List.of());
+                  : List.of(),
+              validateRemoveAttributes(itemRequest.getUpdateItem()));
       case GET_ITEM ->
           combine(
               TableNameValidator.isValid(itemRequest.getGetItem().getTable()),
@@ -148,9 +149,63 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
               TableNameValidator.isValid(itemRequest.getDeleteByPartition().getTable()),
               KeyValidator.isPartitionKeyValid(
                   itemRequest.getDeleteByPartition().getPartitionKey()));
+      case BATCH_GET_ITEMS -> validateBatchGetItems(itemRequest.getBatchGetItems());
+      case BATCH_WRITE_ITEMS -> validateBatchWriteItems(itemRequest.getBatchWriteItems());
       case TRANSACT_WRITE_ITEMS -> validateTransaction(itemRequest.getTransactWriteItems());
       default -> List.of(new ValidationResult(false, "Operation not set"));
     };
+  }
+
+  private static List<ValidationResult> validateRemoveAttributes(
+      ItemRequest.UpdateItem updateItem) {
+    return TransactionContext.validateRemoveAttributes(
+        updateItem.getItem().getAttributes().getFieldsMap().keySet(),
+        updateItem.getRemoveAttributesList());
+  }
+
+  private List<ValidationResult> validateBatchGetItems(ItemRequest.BatchGetItems batchGetItems) {
+    List<ValidationResult> tableErrors = List.of();
+    List<ValidationResult> keyErrors = List.of();
+    for (ItemRequest.BatchGetItem item : batchGetItems.getItemsList()) {
+      tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(item.getTable()));
+      keyErrors = appendErrors(keyErrors, validateSingleKey(item.getKey()));
+    }
+    return combine(tableErrors, keyErrors);
+  }
+
+  private List<ValidationResult> validateBatchWriteItems(
+      ItemRequest.BatchWriteItems batchWriteItems) {
+    List<ValidationResult> operationErrors = List.of();
+    List<ValidationResult> tableErrors = List.of();
+    List<ValidationResult> keyErrors = List.of();
+    List<ValidationResult> valueErrors = List.of();
+    for (ItemRequest.BatchWriteItem item : batchWriteItems.getItemsList()) {
+      String table;
+      com.github.lukaszbudnik.roxdb.v1.Key key;
+      List<ValidationResult> itemValueErrors = List.of();
+      switch (item.getOperationCase()) {
+        case PUT -> {
+          table = item.getPut().getTable();
+          key = item.getPut().getItem().getKey();
+          itemValueErrors = validateStruct(item.getPut().getItem().getAttributes());
+        }
+        case DELETE -> {
+          table = item.getDelete().getTable();
+          key = item.getDelete().getKey();
+        }
+        default -> {
+          operationErrors =
+              appendErrors(
+                  operationErrors,
+                  List.of(new ValidationResult(false, "Invalid batch write operation")));
+          continue;
+        }
+      }
+      tableErrors = appendErrors(tableErrors, TableNameValidator.isValid(table));
+      keyErrors = appendErrors(keyErrors, validateSingleKey(key));
+      valueErrors = appendErrors(valueErrors, itemValueErrors);
+    }
+    return combine(operationErrors, tableErrors, keyErrors, valueErrors);
   }
 
   private static List<ValidationResult> validateStruct(com.google.protobuf.Struct struct) {
@@ -320,7 +375,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
                   validateStruct(item.getUpdate().getItem().getAttributes()),
                   item.getUpdate().hasConditionParams()
                       ? validateStruct(item.getUpdate().getConditionParams())
-                      : List.of());
+                      : List.of(),
+                  validateRemoveAttributes(item.getUpdate()));
         }
         case DELETE -> {
           table = item.getDelete().getTable();
@@ -367,6 +423,8 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
       case QUERY -> query(itemRequest.getQuery(), responseBuilder);
       case DELETE_BY_PARTITION ->
           deleteByPartition(itemRequest.getDeleteByPartition(), responseBuilder);
+      case BATCH_GET_ITEMS -> batchGetItems(itemRequest.getBatchGetItems(), responseBuilder);
+      case BATCH_WRITE_ITEMS -> batchWriteItems(itemRequest.getBatchWriteItems(), responseBuilder);
       case TRANSACT_WRITE_ITEMS ->
           transactWriteItems(itemRequest.getTransactWriteItems(), responseBuilder);
     }
@@ -397,8 +455,11 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
     Map<String, Object> attributes = ProtoUtils.structToMap(protoItem.getAttributes());
     var key = new Key(protoItem.getKey().getPartitionKey(), protoItem.getKey().getSortKey());
     var item = new Item(key, attributes);
+    List<String> removeAttributes = updateItem.getRemoveAttributesList();
     Optional<Condition> condition = ProtoUtils.protoToCondition(updateItem);
-    if (condition.isPresent()) {
+    if (!removeAttributes.isEmpty()) {
+      roxDB.updateItem(tableName, item, removeAttributes, condition.orElse(null));
+    } else if (condition.isPresent()) {
       roxDB.updateItem(tableName, item, condition.get());
     } else {
       roxDB.updateItem(tableName, item);
@@ -479,6 +540,59 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
             .build());
   }
 
+  private void batchGetItems(
+      ItemRequest.BatchGetItems request, ItemResponse.Builder responseBuilder)
+      throws RocksDBException {
+    List<TableKey> tableKeys =
+        request.getItemsList().stream()
+            .map(i -> new TableKey(i.getTable(), ProtoUtils.protoToModel(i.getKey())))
+            .toList();
+    List<BatchGetResult> results = roxDB.batchGetItems(tableKeys);
+    var batchRespBuilder = ItemResponse.BatchGetItemsResponse.newBuilder();
+    for (BatchGetResult result : results) {
+      var itemResultBuilder =
+          ItemResponse.BatchGetItemResult.newBuilder().setTable(result.tableName());
+      if (result.item() != null) {
+        itemResultBuilder.setItem(ProtoUtils.modelToProto(result.item()));
+      } else {
+        itemResultBuilder.setItemNotFound(
+            ItemResponse.GetItemResponse.ItemNotFound.newBuilder()
+                .setKey(ProtoUtils.modelToProto(result.key()))
+                .build());
+      }
+      batchRespBuilder.addResults(itemResultBuilder.build());
+    }
+    responseBuilder.setBatchGetItemsResponse(batchRespBuilder.build());
+  }
+
+  private void batchWriteItems(
+      ItemRequest.BatchWriteItems request, ItemResponse.Builder responseBuilder)
+      throws RocksDBException {
+    List<BatchWriteOperation> operations = new ArrayList<>(request.getItemsCount());
+    for (ItemRequest.BatchWriteItem item : request.getItemsList()) {
+      switch (item.getOperationCase()) {
+        case PUT ->
+            operations.add(
+                new BatchWriteOperation.Put(
+                    item.getPut().getTable(), ProtoUtils.protoToModel(item.getPut().getItem())));
+        case DELETE ->
+            operations.add(
+                new BatchWriteOperation.Delete(
+                    item.getDelete().getTable(),
+                    ProtoUtils.protoToModel(item.getDelete().getKey())));
+        default ->
+            throw new IllegalStateException(
+                "Unexpected batch write operation: " + item.getOperationCase());
+      }
+    }
+    List<Key> modifiedKeys = roxDB.batchWriteItems(operations);
+    var batchRespBuilder = ItemResponse.BatchWriteItemsResponse.newBuilder();
+    for (Key key : modifiedKeys) {
+      batchRespBuilder.addModifiedKeys(ProtoUtils.modelToProto(key));
+    }
+    responseBuilder.setBatchWriteItemsResponse(batchRespBuilder.build());
+  }
+
   private void transactWriteItems(
       ItemRequest.TransactWriteItems transactWriteItems, ItemResponse.Builder responseBuilder)
       throws RocksDBException {
@@ -501,8 +615,11 @@ public class RoxDBGrpcService extends RoxDBGrpc.RoxDBImplBase {
           case UPDATE -> {
             var update = transactWriteItem.getUpdate();
             var modelItem = ProtoUtils.protoToModel(update.getItem());
+            List<String> removeAttributes = update.getRemoveAttributesList();
             Optional<Condition> condition = ProtoUtils.protoToCondition(update);
-            if (condition.isPresent()) {
+            if (!removeAttributes.isEmpty()) {
+              txCtx.update(update.getTable(), modelItem, removeAttributes, condition.orElse(null));
+            } else if (condition.isPresent()) {
               txCtx.update(update.getTable(), modelItem, condition.get());
             } else {
               txCtx.update(update.getTable(), modelItem);

@@ -226,12 +226,20 @@ public class RoxDBImpl implements RoxDB {
 
   @Override
   public void updateItem(String tableName, Item item, Condition condition) throws RocksDBException {
-    if (condition == null) {
-      updateItem(tableName, item);
-      return;
-    }
-    CompiledExpression compiled = ConditionExpressionEvaluator.compile(condition);
-    executeTransaction(txCtx -> txCtx.update(tableName, item, condition, compiled));
+    updateItem(tableName, item, List.of(), condition);
+  }
+
+  @Override
+  public void updateItem(
+      String tableName, Item item, Collection<String> removeAttributes, Condition condition)
+      throws RocksDBException {
+    ensureOpen();
+    Collection<String> removals = removeAttributes == null ? List.of() : removeAttributes;
+    TransactionContext.requireValidRemoveAttributes(item.attributes(), removals);
+    CompiledExpression compiled =
+        condition == null ? null : ConditionExpressionEvaluator.compile(condition);
+    executeTransaction(
+        txCtx -> txCtx.updateValidated(tableName, item, removals, condition, compiled));
   }
 
   // GetItem operation
@@ -480,6 +488,82 @@ public class RoxDBImpl implements RoxDB {
       logger.debug(
           "Deleted {} item(s) in partition {} of {}", writeBatch.count(), partitionKey, tableName);
     }
+  }
+
+  @Override
+  public List<BatchGetResult> batchGetItems(List<TableKey> requests) throws RocksDBException {
+    ensureOpen();
+    if (requests == null || requests.isEmpty()) {
+      return List.of();
+    }
+
+    int size = requests.size();
+    boolean[] present = new boolean[size];
+    List<ColumnFamilyHandle> cfHandles = new ArrayList<>(size);
+    List<byte[]> keyBytesList = new ArrayList<>(size);
+    int idx = 0;
+    for (TableKey req : requests) {
+      Objects.requireNonNull(req, "Batch get request cannot be null");
+      Optional<ColumnFamilyHandle> cf = getColumnFamily(req.tableName());
+      if (cf.isPresent()) {
+        present[idx] = true;
+        cfHandles.add(cf.get());
+        keyBytesList.add(SerDeUtils.serializeKey(req.key()));
+      }
+      idx++;
+    }
+
+    List<byte[]> rawValues =
+        cfHandles.isEmpty() ? List.of() : db.multiGetAsList(cfHandles, keyBytesList);
+
+    List<BatchGetResult> results = new ArrayList<>(size);
+    int rawIdx = 0;
+    idx = 0;
+    for (TableKey req : requests) {
+      byte[] raw = present[idx++] ? rawValues.get(rawIdx++) : null;
+      Item item = raw == null ? null : new Item(req.key(), SerDeUtils.deserializeAttributes(raw));
+      results.add(new BatchGetResult(req.tableName(), req.key(), item));
+    }
+    return results;
+  }
+
+  @Override
+  public List<Key> batchWriteItems(List<BatchWriteOperation> operations) throws RocksDBException {
+    ensureOpen();
+    if (operations == null || operations.isEmpty()) {
+      return List.of();
+    }
+    // Validate non-null elements upfront so a malformed tail entry cannot leave new CFs created
+    for (BatchWriteOperation op : operations) {
+      Objects.requireNonNull(op, "Batch write operation cannot be null");
+    }
+
+    List<Key> modifiedKeys = new ArrayList<>(operations.size());
+    try (WriteBatch writeBatch = new WriteBatch()) {
+      for (BatchWriteOperation op : operations) {
+        switch (op) {
+          case BatchWriteOperation.Put put -> {
+            ColumnFamilyHandle cfHandle = getOrCreateColumnFamily(put.tableName());
+            writeBatch.put(
+                cfHandle,
+                SerDeUtils.serializeKey(put.item().key()),
+                SerDeUtils.serializeAttributes(put.item()));
+            modifiedKeys.add(put.item().key());
+          }
+          case BatchWriteOperation.Delete del -> {
+            Optional<ColumnFamilyHandle> cf = getColumnFamily(del.tableName());
+            if (cf.isPresent()) {
+              writeBatch.delete(cf.get(), SerDeUtils.serializeKey(del.key()));
+            }
+            modifiedKeys.add(del.key());
+          }
+        }
+      }
+      if (writeBatch.count() > 0) {
+        db.write(transactionWriteOptions, writeBatch);
+      }
+    }
+    return modifiedKeys;
   }
 
   @Override
